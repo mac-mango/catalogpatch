@@ -1,0 +1,1350 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_BUILDER_DEFAULTS,
+  autoDetectBuilderMapping,
+  buildShopifyCatalog,
+  splitCatalogIntoChunks,
+  type CatalogBuilderMapping,
+} from "../catalogBuilder";
+import {
+  DEFAULT_PRICING_RULES,
+  applySmartRounding,
+  autoDetectPatcherMapping,
+  buildSafePatchedSheet,
+  computePatchedPrice,
+  exportChangeLogCsv,
+  exportNewSupplierSkusCsv,
+  exportSafePatchCsv,
+  runPatchDiff,
+  verifySafetyInvariants,
+  type ManualOverride,
+  type PatcherMapping,
+  type PricingRules,
+} from "../patcher";
+import {
+  getSampleMode1Sheets,
+  getSampleMode2Sheet,
+  getSampleMode3Sheet,
+} from "../sampleData";
+import {
+  SHOPIFY_BUILDER_HEADERS,
+  SHOPIFY_DAILY_VARIANT_LIMIT,
+  SHOPIFY_LOCKED_HEADERS,
+  SHOPIFY_PARENT_ONLY_HEADERS,
+  findExactHeaderIndex,
+  findHeaderIndex,
+  normalizeMatchKey,
+  parseCsvString,
+  parseFlexibleNumber,
+  replaceSmartQuotes,
+  serializeToCsv,
+  slugifyHandle,
+  type ParsedSheet,
+} from "../shopifySchema";
+import {
+  applyValidatorFixes,
+  auditShopifyCsv,
+  type ValidationIssueCode,
+  type ValidatorCellEdit,
+} from "../validator";
+
+/**
+ * Helper to create an immutable deep snapshot of a ParsedSheet for verifying
+ * zero input mutation and byte-for-byte invariants.
+ */
+function cloneSheet(sheet: ParsedSheet): ParsedSheet {
+  return {
+    fileName: sheet.fileName,
+    headers: [...sheet.headers],
+    rows: sheet.rows.map((row) => [...row]),
+    sourceFormat: sheet.sourceFormat,
+  };
+}
+
+/**
+ * Helper to assert Mode 1 Hard Invariants 1-4 on both an in-memory patched
+ * ParsedSheet and a round-trip parsed CSV string.
+ */
+function assertMode1HardInvariants(
+  originalStore: ParsedSheet,
+  patched: ParsedSheet,
+  allowedMutableHeaders: ReadonlySet<string>,
+  imageOnlyRowIndices: readonly number[],
+  unchangedRowIndices?: readonly number[]
+): void {
+  // HARD INVARIANT 1: Exact row count & header preservation
+  expect(patched.rows.length).toBe(originalStore.rows.length);
+  expect(patched.headers).toEqual(originalStore.headers);
+
+  // Built-in verifier must pass every check
+  const safety = verifySafetyInvariants(originalStore, patched);
+  expect(safety.safe).toBe(true);
+  expect(safety.checks.every((check) => check.passed)).toBe(true);
+
+  // HARD INVARIANT 2: Locked columns and EVERY non-mapped column are 100%
+  // byte-for-byte identical on every row in the original row order.
+  for (const lockedHeader of SHOPIFY_LOCKED_HEADERS) {
+    const colIdx = findExactHeaderIndex(originalStore.headers, lockedHeader);
+    expect(colIdx).toBeGreaterThanOrEqual(0);
+    for (let r = 0; r < originalStore.rows.length; r++) {
+      expect(patched.rows[r][colIdx]).toBe(originalStore.rows[r][colIdx]);
+    }
+  }
+
+  for (let c = 0; c < originalStore.headers.length; c++) {
+    const header = originalStore.headers[c];
+    if (allowedMutableHeaders.has(header)) continue;
+    for (let r = 0; r < originalStore.rows.length; r++) {
+      expect(patched.rows[r][c]).toBe(originalStore.rows[r][c]);
+    }
+  }
+
+  // HARD INVARIANT 3: Image-only rows are 100% byte-for-byte identical across EVERY column
+  for (const imgRowIdx of imageOnlyRowIndices) {
+    expect(patched.rows[imgRowIdx]).toEqual(originalStore.rows[imgRowIdx]);
+  }
+
+  // Optional check: rows that should not mutate at all (e.g. unmatched rows when zeroUnmatchedInventory=false)
+  if (unchangedRowIndices) {
+    for (const rowIdx of unchangedRowIndices) {
+      expect(patched.rows[rowIdx]).toEqual(originalStore.rows[rowIdx]);
+    }
+  }
+}
+
+/**
+ * Helper to generate a realistic multi-product supplier sheet for Mode 2
+ * 1,000-variant daily chunk splitter tests.
+ */
+function buildSyntheticSupplierSheet(
+  productVariantCounts: readonly number[]
+): ParsedSheet {
+  const headers = [
+    "Style Code",
+    "Title",
+    "Vendor",
+    "Type",
+    "Color",
+    "Size",
+    "Wholesale Cost",
+    "MSRP",
+    "SKU",
+    "Stock",
+    "Weight (g)",
+    "Image URL",
+  ];
+
+  const colors = ["Navy", "Black", "Forest", "Sand", "Slate", "Rust", "Ivory", "Cobalt"];
+  const sizes = ["XS", "S", "M", "L", "XL", "XXL", "30", "32", "34", "36"];
+  const rows: string[][] = [];
+
+  for (let p = 0; p < productVariantCounts.length; p++) {
+    const productNum = String(p + 1).padStart(4, "0");
+    const styleCode = `STY-${productNum}`;
+    const title = `Alpine Expedition Jacket ${productNum}`;
+    const variantCount = productVariantCounts[p];
+
+    for (let v = 0; v < variantCount; v++) {
+      const color = colors[Math.floor(v / sizes.length) % colors.length];
+      const size = sizes[v % sizes.length];
+      rows.push([
+        styleCode,
+        title,
+        "Northwind Outdoor",
+        "Outerwear",
+        color,
+        size,
+        "55.00",
+        "129.00",
+        `NW-${productNum}-V${String(v + 1).padStart(2, "0")}`,
+        String(10 + (v % 25)),
+        "420",
+        `https://cdn.northwindgear.example/catalog/${styleCode.toLowerCase()}.jpg`,
+      ]);
+    }
+  }
+
+  return {
+    fileName: "synthetic-large-catalog.csv",
+    headers,
+    rows,
+    sourceFormat: "csv",
+  };
+}
+
+describe("Shared Shopify Schema Utilities", () => {
+  it("parses UTF-8 BOM and RFC 4180 quoted fields losslessly and round-trips via serializeToCsv", () => {
+    const rawCsv =
+      '\uFEFFHandle,Title,"Body (HTML)",Variant Price\r\n' +
+      'alpha-pack,"Alpha, ""Pro"" Pack","<p>Line 1\nLine 2</p>",149.99\r\n';
+    const parsed = parseCsvString(rawCsv, "bom-test.csv");
+
+    expect(parsed.headers).toEqual(["Handle", "Title", "Body (HTML)", "Variant Price"]);
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0]).toEqual([
+      "alpha-pack",
+      'Alpha, "Pro" Pack',
+      "<p>Line 1\nLine 2</p>",
+      "149.99",
+    ]);
+
+    const reparsed = parseCsvString(serializeToCsv(parsed.headers, parsed.rows));
+    expect(reparsed.headers).toEqual(parsed.headers);
+    expect(reparsed.rows).toEqual(parsed.rows);
+  });
+
+  it("parses US/EU prices, currency symbols, smart quotes, handles, and match keys cleanly", () => {
+    expect(parseFlexibleNumber("45,50")).toEqual({
+      value: 45.5,
+      cleanedFromComma: true,
+      cleanedQuotes: false,
+      cleanedCurrency: false,
+    });
+    expect(parseFlexibleNumber("\u201C129.00\u201D")).toEqual({
+      value: 129,
+      cleanedFromComma: false,
+      cleanedQuotes: true,
+      cleanedCurrency: false,
+    });
+    expect(parseFlexibleNumber("€1.299,50")).toEqual({
+      value: 1299.5,
+      cleanedFromComma: true,
+      cleanedQuotes: false,
+      cleanedCurrency: true,
+    });
+    expect(parseFlexibleNumber("$1,250.75")).toEqual({
+      value: 1250.75,
+      cleanedFromComma: false,
+      cleanedQuotes: false,
+      cleanedCurrency: true,
+    });
+
+    expect(replaceSmartQuotes("Men\u2019s \u201CPro\u201D Shell")).toEqual({
+      value: `Men's "Pro" Shell`,
+      changed: true,
+    });
+    expect(slugifyHandle("Men\u2019s Café 3L Shell — Pro!")).toBe("men-s-cafe-3l-shell-pro");
+    expect(normalizeMatchKey("  nw-grs-nvy-m  ", true)).toBe("NW-GRS-NVY-M");
+    expect(normalizeMatchKey("  nw-grs-nvy-m  ", false)).toBe("  nw-grs-nvy-m  ");
+  });
+});
+
+describe("Mode 1: Safe Price & Stock Patcher Hard Invariants", () => {
+  const TARGET_MUTABLE_HEADERS = new Set([
+    "Variant Price",
+    "Variant Compare At Price",
+    "Variant Inventory Qty",
+    "Cost per item",
+  ]);
+  const SAMPLE_IMAGE_ONLY_ROW_INDICES = [3, 7, 14] as const;
+  const SAMPLE_UNMATCHED_ROW_INDICES = [10, 12, 17] as const;
+
+  it("auto-detects sample mapping and reports exact sample counts, EU comma cleanup, and curly quote cleanup", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+
+    expect(mapping).toEqual<PatcherMapping>({
+      storeMatchCol: "Variant SKU",
+      supplierMatchCol: "Supplier SKU",
+      normalizeMatchKey: true,
+      supplierPriceCol: "Unit Price",
+      supplierCompareAtCol: "Compare At",
+      supplierQtyCol: "Stock Qty",
+      supplierCostCol: "Wholesale Cost",
+    });
+
+    const diff = runPatchDiff(storeSheet, supplierSheet, mapping, DEFAULT_PRICING_RULES);
+
+    // Exact sample counts
+    expect(diff.summary.totalStoreRows).toBe(18);
+    expect(diff.summary.variantRows).toBe(15);
+    expect(diff.summary.imageOnlyRows).toBe(3);
+    expect(diff.summary.matchedCount).toBe(12);
+    expect(diff.summary.priceUpCount).toBe(6);
+    expect(diff.summary.priceDownCount).toBe(2);
+    expect(diff.summary.pricesChanged).toBe(8);
+    expect(diff.summary.droppedToZero).toBe(2);
+    expect(diff.summary.newSupplierSkus).toBe(2);
+    expect(diff.summary.unmatchedStoreSkus).toBe(3);
+    expect(diff.summary.unmatchedStoreSkus).toBeGreaterThan(0);
+
+    // EU decimal comma "45,50" cleaned to "45.50" (and cost "20,25" -> "20.25")
+    const euRow = diff.rows.find((row) => row.sku === "NW-ATB-CHR-M");
+    expect(euRow).toBeDefined();
+    expect(euRow?.oldPrice).toBe("39.00");
+    expect(euRow?.newPrice).toBe("45.50");
+    expect(euRow?.newCost).toBe("20.25");
+    expect(euRow?.cleanedNotes.some((n) => n.includes("45,50") && n.includes("45.50"))).toBe(true);
+    expect(euRow?.cleanedNotes.some((n) => n.toLowerCase().includes("smart quotes"))).toBe(true);
+
+    // Curly quotes “129.00” cleaned to "129.00"
+    const curlyPriceRow = diff.rows.find((row) => row.sku === "NW-CTP-KHK-32");
+    expect(curlyPriceRow).toBeDefined();
+    expect(curlyPriceRow?.oldPrice).toBe("115.00");
+    expect(curlyPriceRow?.newPrice).toBe("129.00");
+    expect(curlyPriceRow?.cleanedNotes.some((n) => n.toLowerCase().includes("smart quotes"))).toBe(
+      true
+    );
+
+    // Dropped-to-zero SKUs
+    const zeroSkus = diff.rows.filter((r) => r.droppedToZero).map((r) => r.sku);
+    expect(zeroSkus).toEqual(["NW-GRS-SLT-M", "NW-SDH-OBS-L"]);
+
+    // Brand-new supplier SKUs
+    expect(diff.newSkus.map((s) => s.sku)).toEqual(["NW-GRS-EMB-L", "NW-TLP-SLV-OS"]);
+  });
+
+  it("enforces Hard Invariants 1-4 in buildSafePatchedSheet AND after exportSafePatchCsv -> parseCsvString round-trip without mutating inputs", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const originalStoreSnapshot = cloneSheet(storeSheet);
+    const originalSupplierSnapshot = cloneSheet(supplierSheet);
+
+    const mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+    const diff = runPatchDiff(storeSheet, supplierSheet, mapping, DEFAULT_PRICING_RULES);
+
+    const patchedSheet = buildSafePatchedSheet(storeSheet, diff);
+    const exportedCsv = exportSafePatchCsv(storeSheet, diff);
+    const roundTripSheet = parseCsvString(exportedCsv, storeSheet.fileName);
+
+    // Input sheets must never be mutated
+    expect(storeSheet).toEqual(originalStoreSnapshot);
+    expect(supplierSheet).toEqual(originalSupplierSnapshot);
+
+    // Verify Hard Invariants 1, 2, 3, 4 on both in-memory patched sheet and CSV round-trip
+    assertMode1HardInvariants(
+      originalStoreSnapshot,
+      patchedSheet,
+      TARGET_MUTABLE_HEADERS,
+      SAMPLE_IMAGE_ONLY_ROW_INDICES,
+      SAMPLE_UNMATCHED_ROW_INDICES
+    );
+    assertMode1HardInvariants(
+      originalStoreSnapshot,
+      roundTripSheet,
+      TARGET_MUTABLE_HEADERS,
+      SAMPLE_IMAGE_ONLY_ROW_INDICES,
+      SAMPLE_UNMATCHED_ROW_INDICES
+    );
+
+    // Hard Invariant 4: Verify exact cells updated on matched rows in both patched & round-trip CSV
+    const priceIdx = findExactHeaderIndex(originalStoreSnapshot.headers, "Variant Price");
+    const compareAtIdx = findExactHeaderIndex(
+      originalStoreSnapshot.headers,
+      "Variant Compare At Price"
+    );
+    const qtyIdx = findExactHeaderIndex(originalStoreSnapshot.headers, "Variant Inventory Qty");
+    const costIdx = findExactHeaderIndex(originalStoreSnapshot.headers, "Cost per item");
+
+    // Row 0: NW-GRS-NVY-M (249->269, compareAt 289->299, qty 18->24, cost 112->121)
+    expect(roundTripSheet.rows[0][priceIdx]).toBe("269.00");
+    expect(roundTripSheet.rows[0][compareAtIdx]).toBe("299.00");
+    expect(roundTripSheet.rows[0][qtyIdx]).toBe("24");
+    expect(roundTripSheet.rows[0][costIdx]).toBe("121.00");
+
+    // Row 2: NW-GRS-SLT-M (qty 9->0, price unchanged at 249.00)
+    expect(roundTripSheet.rows[2][priceIdx]).toBe("249.00");
+    expect(roundTripSheet.rows[2][qtyIdx]).toBe("0");
+
+    // Row 8: NW-ATB-CHR-M (EU comma 45,50 -> 45.50, cost 20,25 -> 20.25)
+    expect(roundTripSheet.rows[8][priceIdx]).toBe("45.50");
+    expect(roundTripSheet.rows[8][costIdx]).toBe("20.25");
+
+    // Row 11: NW-CTP-KHK-32 (curly quote “129.00” -> 129.00, compareAt 149.00)
+    expect(roundTripSheet.rows[11][priceIdx]).toBe("129.00");
+    expect(roundTripSheet.rows[11][compareAtIdx]).toBe("149.00");
+
+    // Row 15: NW-RWP-COB-SM (price drop 159.00 -> 139.00, cost 72.00 -> 64.00)
+    expect(roundTripSheet.rows[15][priceIdx]).toBe("139.00");
+    expect(roundTripSheet.rows[15][costIdx]).toBe("64.00");
+
+    // Row 13: NW-CTP-GRP-32 (matched but completely unchanged)
+    expect(roundTripSheet.rows[13]).toEqual(originalStoreSnapshot.rows[13]);
+
+    // Verify ONLY allowed target cells changed across the entire 18x30 matrix
+    const matchedRowIndices = new Set(diff.rows.filter((r) => r.matched).map((r) => r.rowIndex));
+    for (let r = 0; r < originalStoreSnapshot.rows.length; r++) {
+      for (let c = 0; c < originalStoreSnapshot.headers.length; c++) {
+        if (roundTripSheet.rows[r][c] !== originalStoreSnapshot.rows[r][c]) {
+          expect(matchedRowIndices.has(r)).toBe(true);
+          expect(TARGET_MUTABLE_HEADERS.has(originalStoreSnapshot.headers[c])).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("supports direct pricing mode with .99, .95, and whole smart rounding", () => {
+    expect(applySmartRounding(45.5, "99")).toBe(45.99);
+    expect(applySmartRounding(45.5, "95")).toBe(45.95);
+    expect(applySmartRounding(45.5, "whole")).toBe(46);
+    expect(applySmartRounding(45.49, "whole")).toBe(45);
+    expect(applySmartRounding(45.5, "none")).toBe(45.5);
+    expect(applySmartRounding(0, "99")).toBe(0);
+    expect(applySmartRounding(-10, "95")).toBe(0);
+
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+
+    const diff99 = runPatchDiff(storeSheet, supplierSheet, mapping, {
+      ...DEFAULT_PRICING_RULES,
+      mode: "direct",
+      rounding: "99",
+    });
+    expect(diff99.rows.find((r) => r.sku === "NW-ATB-CHR-M")?.newPrice).toBe("45.99");
+    expect(diff99.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("269.99");
+
+    const diff95 = runPatchDiff(storeSheet, supplierSheet, mapping, {
+      ...DEFAULT_PRICING_RULES,
+      mode: "direct",
+      rounding: "95",
+    });
+    expect(diff95.rows.find((r) => r.sku === "NW-ATB-CHR-M")?.newPrice).toBe("45.95");
+    expect(diff95.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("269.95");
+
+    const diffWhole = runPatchDiff(storeSheet, supplierSheet, mapping, {
+      ...DEFAULT_PRICING_RULES,
+      mode: "direct",
+      rounding: "whole",
+    });
+    expect(diffWhole.rows.find((r) => r.sku === "NW-ATB-CHR-M")?.newPrice).toBe("46.00");
+    expect(diffWhole.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("269.00");
+  });
+
+  it("supports markup pricing mode with multiplier (2.2x) and margin (50% -> 2x cost)", () => {
+    const multiplierRules: PricingRules = {
+      ...DEFAULT_PRICING_RULES,
+      mode: "markup",
+      markupType: "multiplier",
+      multiplier: 2.2,
+      rounding: "none",
+    };
+    expect(computePatchedPrice(100, multiplierRules)).toBe(220);
+    expect(computePatchedPrice(50, { ...multiplierRules, rounding: "99" })).toBe(110.99);
+
+    const marginRules: PricingRules = {
+      ...DEFAULT_PRICING_RULES,
+      mode: "markup",
+      markupType: "margin",
+      marginPercent: 50,
+      rounding: "none",
+    };
+    // 50% gross margin => cost / (1 - 0.50) = 2x cost
+    expect(computePatchedPrice(100, marginRules)).toBe(200);
+    expect(computePatchedPrice(60, { ...marginRules, marginPercent: 60 })).toBe(150);
+
+    // End-to-end Mode 1 diff using Wholesale Cost as supplierPriceCol
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const costBasedMapping: PatcherMapping = {
+      ...autoDetectPatcherMapping(storeSheet, supplierSheet),
+      supplierPriceCol: "Wholesale Cost",
+    };
+
+    const diffMultiplier = runPatchDiff(
+      storeSheet,
+      supplierSheet,
+      costBasedMapping,
+      multiplierRules
+    );
+    // NW-GRS-NVY-M cost = 121.00 -> 121 * 2.2 = 266.20
+    expect(diffMultiplier.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("266.20");
+    // NW-ATB-CHR-M cost = "20,25" -> 20.25 * 2.2 = 44.55
+    expect(diffMultiplier.rows.find((r) => r.sku === "NW-ATB-CHR-M")?.newPrice).toBe("44.55");
+
+    const diffMargin = runPatchDiff(storeSheet, supplierSheet, costBasedMapping, marginRules);
+    // NW-GRS-NVY-M cost = 121.00 -> 50% margin = 242.00
+    expect(diffMargin.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("242.00");
+    // NW-ATB-CHR-M cost = 20.25 -> 50% margin = 40.50
+    expect(diffMargin.rows.find((r) => r.sku === "NW-ATB-CHR-M")?.newPrice).toBe("40.50");
+  });
+
+  it("computes autoCompareAt (+20% over new price) on matched rows only and preserves safety invariants", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+    const rules: PricingRules = {
+      ...DEFAULT_PRICING_RULES,
+      autoCompareAt: true,
+      autoCompareAtPercent: 20,
+      rounding: "none",
+    };
+
+    const diff = runPatchDiff(storeSheet, supplierSheet, mapping, rules);
+    const patched = buildSafePatchedSheet(storeSheet, diff);
+    const compareAtIdx = findExactHeaderIndex(storeSheet.headers, "Variant Compare At Price");
+
+    // NW-GRS-NVY-M: newPrice 269.00 -> +20% = 322.80
+    expect(diff.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newCompareAt).toBe("322.80");
+    expect(patched.rows[0][compareAtIdx]).toBe("322.80");
+
+    // NW-ATB-CHR-M: newPrice 45.50 -> +20% = 54.60 (even when store compareAt was blank)
+    expect(diff.rows.find((r) => r.sku === "NW-ATB-CHR-M")?.newCompareAt).toBe("54.60");
+    expect(patched.rows[8][compareAtIdx]).toBe("54.60");
+
+    // Unmatched rows keep original Compare At untouched
+    expect(patched.rows[10][compareAtIdx]).toBe(storeSheet.rows[10][compareAtIdx]);
+    expect(patched.rows[12][compareAtIdx]).toBe(storeSheet.rows[12][compareAtIdx]);
+
+    assertMode1HardInvariants(
+      storeSheet,
+      patched,
+      TARGET_MUTABLE_HEADERS,
+      SAMPLE_IMAGE_ONLY_ROW_INDICES,
+      SAMPLE_UNMATCHED_ROW_INDICES
+    );
+  });
+
+  it("zeroes unmatched variant SKUs when zeroUnmatchedInventory is true while leaving image-only rows 100% untouched", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+    const rules: PricingRules = {
+      ...DEFAULT_PRICING_RULES,
+      zeroUnmatchedInventory: true,
+    };
+
+    const diff = runPatchDiff(storeSheet, supplierSheet, mapping, rules);
+    const patched = buildSafePatchedSheet(storeSheet, diff);
+    const roundTrip = parseCsvString(exportSafePatchCsv(storeSheet, diff));
+    const qtyIdx = findExactHeaderIndex(storeSheet.headers, "Variant Inventory Qty");
+
+    // 2 matched SKUs dropped to 0 + 3 unmatched SKUs zeroed = 5 droppedToZero
+    expect(diff.summary.droppedToZero).toBe(5);
+    expect(diff.summary.unmatchedStoreSkus).toBe(3);
+
+    for (const unmatchedIdx of SAMPLE_UNMATCHED_ROW_INDICES) {
+      const diffRow = diff.rows.find((r) => r.rowIndex === unmatchedIdx);
+      expect(diffRow?.matched).toBe(false);
+      expect(diffRow?.newQty).toBe("0");
+      expect(diffRow?.droppedToZero).toBe(true);
+      expect(diffRow?.status).toBe("out_of_stock");
+
+      // Only Variant Inventory Qty changed on unmatched rows
+      expect(patched.rows[unmatchedIdx][qtyIdx]).toBe("0");
+      expect(roundTrip.rows[unmatchedIdx][qtyIdx]).toBe("0");
+      for (let c = 0; c < storeSheet.headers.length; c++) {
+        if (c === qtyIdx) continue;
+        expect(roundTrip.rows[unmatchedIdx][c]).toBe(storeSheet.rows[unmatchedIdx][c]);
+      }
+    }
+
+    // HARD INVARIANT 3: Image-only rows (empty SKU) remain 100% byte-for-byte identical across EVERY column!
+    for (const imgIdx of SAMPLE_IMAGE_ONLY_ROW_INDICES) {
+      expect(patched.rows[imgIdx]).toEqual(storeSheet.rows[imgIdx]);
+      expect(roundTrip.rows[imgIdx]).toEqual(storeSheet.rows[imgIdx]);
+      expect(roundTrip.rows[imgIdx][qtyIdx]).toBe("");
+    }
+
+    assertMode1HardInvariants(
+      storeSheet,
+      patched,
+      TARGET_MUTABLE_HEADERS,
+      SAMPLE_IMAGE_ONLY_ROW_INDICES
+    );
+    assertMode1HardInvariants(
+      storeSheet,
+      roundTrip,
+      TARGET_MUTABLE_HEADERS,
+      SAMPLE_IMAGE_ONLY_ROW_INDICES
+    );
+  });
+
+  it("propagates manual inline overrides (newPrice, newQty) to diff KPIs, patched CSV, and change log CSV while keeping image-only rows immune", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+
+    const overrides: Record<number, ManualOverride> = {
+      // Override matched row 0 (NW-GRS-NVY-M)
+      0: { newPrice: "279.99", newQty: "50" },
+      // Override matched-unchanged row 13 (NW-CTP-GRP-32: 115.00->99.00 drop, qty 16->0 out of stock)
+      13: { newPrice: "99.00", newQty: "0" },
+      // Attempted override on image-only row 3 must be ignored
+      3: { newPrice: "123.45", newQty: "99" },
+    };
+
+    const diff = runPatchDiff(storeSheet, supplierSheet, mapping, DEFAULT_PRICING_RULES, overrides);
+
+    // KPIs reflect manual overrides: +1 price drop (2 -> 3) and +1 dropped to zero (2 -> 3)
+    expect(diff.summary.priceUpCount).toBe(6);
+    expect(diff.summary.priceDownCount).toBe(3);
+    expect(diff.summary.pricesChanged).toBe(9);
+    expect(diff.summary.droppedToZero).toBe(3);
+
+    const row0 = diff.rows.find((r) => r.rowIndex === 0);
+    expect(row0?.hasManualOverride).toBe(true);
+    expect(row0?.newPrice).toBe("279.99");
+    expect(row0?.newQty).toBe("50");
+
+    const row13 = diff.rows.find((r) => r.rowIndex === 13);
+    expect(row13?.hasManualOverride).toBe(true);
+    expect(row13?.newPrice).toBe("99.00");
+    expect(row13?.newQty).toBe("0");
+    expect(row13?.droppedToZero).toBe(true);
+
+    // Verify propagation to exported patched CSV
+    const patchedRoundTrip = parseCsvString(exportSafePatchCsv(storeSheet, diff));
+    const priceIdx = findExactHeaderIndex(storeSheet.headers, "Variant Price");
+    const qtyIdx = findExactHeaderIndex(storeSheet.headers, "Variant Inventory Qty");
+
+    expect(patchedRoundTrip.rows[0][priceIdx]).toBe("279.99");
+    expect(patchedRoundTrip.rows[0][qtyIdx]).toBe("50");
+    expect(patchedRoundTrip.rows[13][priceIdx]).toBe("99.00");
+    expect(patchedRoundTrip.rows[13][qtyIdx]).toBe("0");
+
+    // Image-only row 3 remains completely untouched despite override entry
+    expect(patchedRoundTrip.rows[3]).toEqual(storeSheet.rows[3]);
+
+    // Verify propagation to change log CSV
+    const changeLogSheet = parseCsvString(exportChangeLogCsv(diff), "changelog.csv");
+    expect(changeLogSheet.rows).toHaveLength(15);
+
+    const skuCol = findExactHeaderIndex(changeLogSheet.headers, "SKU");
+    const newPriceCol = findExactHeaderIndex(changeLogSheet.headers, "New Price");
+    const newQtyCol = findExactHeaderIndex(changeLogSheet.headers, "New Qty");
+    const overrideCol = findExactHeaderIndex(changeLogSheet.headers, "Manual Override");
+    const rowNumCol = findExactHeaderIndex(changeLogSheet.headers, "Row");
+
+    const logRow0 = changeLogSheet.rows.find((r) => r[skuCol] === "NW-GRS-NVY-M");
+    expect(logRow0?.[rowNumCol]).toBe("2");
+    expect(logRow0?.[newPriceCol]).toBe("279.99");
+    expect(logRow0?.[newQtyCol]).toBe("50");
+    expect(logRow0?.[overrideCol]).toBe("Yes");
+
+    const logRow13 = changeLogSheet.rows.find((r) => r[skuCol] === "NW-CTP-GRP-32");
+    expect(logRow13?.[rowNumCol]).toBe("15");
+    expect(logRow13?.[newPriceCol]).toBe("99.00");
+    expect(logRow13?.[newQtyCol]).toBe("0");
+    expect(logRow13?.[overrideCol]).toBe("Yes");
+
+    const logRow1 = changeLogSheet.rows.find((r) => r[skuCol] === "NW-GRS-NVY-L");
+    expect(logRow1?.[overrideCol]).toBe("No");
+  });
+
+  it("exports only the 2 brand-new supplier SKUs with original supplier headers and exports full audit change log CSV", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+    const diff = runPatchDiff(storeSheet, supplierSheet, mapping, DEFAULT_PRICING_RULES);
+
+    const newSkusCsv = exportNewSupplierSkusCsv(supplierSheet, diff);
+    const parsedNewSkus = parseCsvString(newSkusCsv, "new-skus.csv");
+
+    expect(parsedNewSkus.headers).toEqual(supplierSheet.headers);
+    expect(parsedNewSkus.rows).toHaveLength(2);
+    expect(parsedNewSkus.rows[0]).toEqual([
+      "NW-GRS-EMB-L",
+      "Glacier Ridge 3L Shell - Ember L",
+      "269.00",
+      "299.00",
+      "20",
+      "121.00",
+    ]);
+    expect(parsedNewSkus.rows[1]).toEqual([
+      "NW-TLP-SLV-OS",
+      "Timberline Carbon Trekking Poles",
+      "94.00",
+      "110.00",
+      "35",
+      "41.50",
+    ]);
+
+    const changeLogCsv = exportChangeLogCsv(diff);
+    const parsedLog = parseCsvString(changeLogCsv, "change-log.csv");
+
+    expect(parsedLog.headers).toEqual([
+      "Row",
+      "Handle",
+      "SKU",
+      "Product",
+      "Variant",
+      "Old Price",
+      "New Price",
+      "Price Delta %",
+      "Old Qty",
+      "New Qty",
+      "Old Compare At",
+      "New Compare At",
+      "Old Cost",
+      "New Cost",
+      "Status",
+      "Manual Override",
+      "Cleaning Notes",
+    ]);
+    expect(parsedLog.rows).toHaveLength(15);
+
+    const skuCol = findExactHeaderIndex(parsedLog.headers, "SKU");
+    const deltaCol = findExactHeaderIndex(parsedLog.headers, "Price Delta %");
+    const notesCol = findExactHeaderIndex(parsedLog.headers, "Cleaning Notes");
+
+    const euLogRow = parsedLog.rows.find((r) => r[skuCol] === "NW-ATB-CHR-M");
+    expect(euLogRow?.[deltaCol]).toBe("+16.7%");
+    expect(euLogRow?.[notesCol]).toContain("45,50");
+    expect(euLogRow?.[notesCol]).toContain("45.50");
+  });
+
+  it("respects normalizeMatchKey toggle when supplier SKUs differ in case or surrounding whitespace", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const messySupplier = cloneSheet(supplierSheet);
+    // Lowercase + whitespace-pad the first supplier SKU (NW-GRS-NVY-M)
+    messySupplier.rows[0][0] = "  nw-grs-nvy-m  ";
+
+    const normalizedMapping = autoDetectPatcherMapping(storeSheet, messySupplier);
+    const diffNormalized = runPatchDiff(
+      storeSheet,
+      messySupplier,
+      { ...normalizedMapping, normalizeMatchKey: true },
+      DEFAULT_PRICING_RULES
+    );
+    expect(diffNormalized.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.matched).toBe(true);
+    expect(diffNormalized.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("269.00");
+
+    const diffExact = runPatchDiff(
+      storeSheet,
+      messySupplier,
+      { ...normalizedMapping, normalizeMatchKey: false },
+      DEFAULT_PRICING_RULES
+    );
+    expect(diffExact.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.matched).toBe(false);
+    expect(diffExact.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("249.00");
+  });
+});
+
+describe("Mode 2: Variant-Safe New Catalog Builder Invariants", () => {
+  it("groups the 12-row sample sheet into 4 multi-variant products with clean URL-safe Handles and strict parent-only fields", () => {
+    const sampleSheet = getSampleMode2Sheet();
+    const mapping = autoDetectBuilderMapping(sampleSheet);
+
+    expect(mapping.groupByColumn).toBe("Style Code");
+    expect(mapping.columns.Title).toBe("Title");
+    expect(mapping.columns.Vendor).toBe("Vendor");
+    expect(mapping.columns.Type).toBe("Type");
+    expect(mapping.columns["Option1 Value"]).toBe("Color");
+    expect(mapping.columns["Option2 Value"]).toBe("Size");
+    expect(mapping.defaults.option1Name).toBe("Color");
+    expect(mapping.defaults.option2Name).toBe("Size");
+
+    const result = buildShopifyCatalog(sampleSheet, mapping);
+
+    expect(result.headers).toEqual([...SHOPIFY_BUILDER_HEADERS]);
+    expect(result.productCount).toBe(4);
+    expect(result.variantRowCount).toBe(12);
+    expect(result.rows).toHaveLength(12);
+    expect(result.duplicateIssues).toHaveLength(0);
+    expect(result.exceedsDailyLimit).toBe(false);
+    expect(result.chunks).toHaveLength(1);
+
+    const handleIdx = findExactHeaderIndex(result.headers, "Handle");
+    const uniqueHandles = Array.from(new Set(result.rows.map((r) => r[handleIdx])));
+    expect(uniqueHandles).toEqual([
+      "coastal-linen-camp-shirt",
+      "mercer-heavyweight-pocket-tee",
+      "bayside-organic-cotton-chino",
+      "marin-packable-windbreaker",
+    ]);
+
+    // Every Handle is strictly URL-safe lowercase slug
+    for (const handle of uniqueHandles) {
+      expect(handle).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    }
+
+    // Verify parent-only fields appear ONLY on the first row of each Handle and are strictly "" on all child rows
+    const checkedParentHeaders = [
+      "Title",
+      "Vendor",
+      "Type",
+      "Published",
+      "Option1 Name",
+      "Option2 Name",
+      "Status",
+    ] as const;
+
+    const seenHandles = new Set<string>();
+    for (let r = 0; r < result.rows.length; r++) {
+      const row = result.rows[r];
+      const handle = row[handleIdx];
+      const isFirstRowForHandle = !seenHandles.has(handle);
+      seenHandles.add(handle);
+
+      expect(result.rowMeta[r].isParentRow).toBe(isFirstRowForHandle);
+
+      for (const header of checkedParentHeaders) {
+        const colIdx = findExactHeaderIndex(result.headers, header);
+        if (isFirstRowForHandle) {
+          expect(row[colIdx]).not.toBe("");
+        } else {
+          expect(row[colIdx]).toBe("");
+        }
+      }
+
+      // Also verify ALL SHOPIFY_PARENT_ONLY_HEADERS are strictly "" on every child row
+      if (!isFirstRowForHandle) {
+        for (const parentOnlyHeader of SHOPIFY_PARENT_ONLY_HEADERS) {
+          const colIdx = findExactHeaderIndex(result.headers, parentOnlyHeader);
+          if (colIdx !== -1) {
+            expect(row[colIdx]).toBe("");
+          }
+        }
+      }
+    }
+
+    // Cross-mode sanity: exported Mode 2 CSV must pass Mode 3 pre-flight validator with 9/9 checks!
+    const parsedCatalog = parseCsvString(result.csv, "built-catalog.csv");
+    const validation = auditShopifyCsv(parsedCatalog);
+    expect(validation.summary.readyForShopify).toBe(true);
+    expect(validation.summary.passedCategories).toBe(9);
+  });
+
+  it("detects duplicate (Color, Size) option combinations within a Handle and clears them via optionOverrides", () => {
+    const baseSheet = getSampleMode2Sheet();
+    const dupSheet = cloneSheet(baseSheet);
+    const sizeIdx = findExactHeaderIndex(dupSheet.headers, "Size");
+
+    // Make row 1 (SPR-101 Sand / L) collide with row 0 (SPR-101 Sand / M)
+    dupSheet.rows[1][sizeIdx] = "M";
+
+    const mapping = autoDetectBuilderMapping(dupSheet);
+    const beforeFix = buildShopifyCatalog(dupSheet, mapping);
+
+    expect(beforeFix.duplicateIssues.length).toBeGreaterThan(0);
+    expect(beforeFix.duplicateIssues).toHaveLength(1);
+    expect(beforeFix.duplicateIssues[0].handle).toBe("coastal-linen-camp-shirt");
+    expect(beforeFix.duplicateIssues[0].optionCombo).toBe("Sand / M");
+    expect(beforeFix.duplicateIssues[0].rowIndices).toEqual([0, 1]);
+    expect(beforeFix.duplicateRowIndices).toEqual([0, 1]);
+    expect(beforeFix.rowMeta[0].isDuplicateOption).toBe(true);
+    expect(beforeFix.rowMeta[1].isDuplicateOption).toBe(true);
+
+    // Fix the colliding cell using optionOverrides
+    const afterFix = buildShopifyCatalog(dupSheet, mapping, {
+      1: { option2Value: "XL" },
+    });
+
+    expect(afterFix.duplicateIssues).toHaveLength(0);
+    expect(afterFix.duplicateRowIndices).toHaveLength(0);
+    expect(afterFix.rowMeta[0].isDuplicateOption).toBe(false);
+    expect(afterFix.rowMeta[1].isDuplicateOption).toBe(false);
+    expect(afterFix.rowMeta[1].option2Value).toBe("XL");
+
+    const opt2ValIdx = findExactHeaderIndex(afterFix.headers, "Option2 Value");
+    expect(afterFix.rows[1][opt2ValIdx]).toBe("XL");
+  });
+
+  it("HARD INVARIANT (1,000-Variant Auto-Splitter): splits 250 products x 5 variants (1,250 rows) with ZERO Handles split across chunks", () => {
+    const productCounts = new Array<number>(250).fill(5);
+    const largeSheet = buildSyntheticSupplierSheet(productCounts);
+    const mapping = autoDetectBuilderMapping(largeSheet);
+
+    const result = buildShopifyCatalog(largeSheet, mapping);
+
+    expect(result.productCount).toBe(250);
+    expect(result.variantRowCount).toBe(1250);
+    expect(result.duplicateIssues).toHaveLength(0);
+    expect(result.exceedsDailyLimit).toBe(true);
+    expect(result.chunks.length).toBeGreaterThanOrEqual(2);
+    expect(result.chunks).toHaveLength(2);
+
+    // Total rows across all chunks === total catalog rows
+    const totalChunkRows = result.chunks.reduce((sum, chunk) => sum + chunk.rowCount, 0);
+    expect(totalChunkRows).toBe(1250);
+    expect(result.chunks[0].rowCount).toBe(1000);
+    expect(result.chunks[1].rowCount).toBe(250);
+
+    // ZERO Handles ever appear in more than one chunk + each chunk CSV parses cleanly
+    const handleToChunkDay = new Map<string, number>();
+    const handleIdx = findExactHeaderIndex(result.headers, "Handle");
+
+    for (const chunk of result.chunks) {
+      expect(chunk.rowCount).toBeLessThanOrEqual(SHOPIFY_DAILY_VARIANT_LIMIT);
+      expect(chunk.rows).toHaveLength(chunk.rowCount);
+
+      const parsedChunk = parseCsvString(chunk.csv, chunk.fileName);
+      expect(parsedChunk.headers).toEqual(result.headers);
+      expect(parsedChunk.rows).toHaveLength(chunk.rowCount);
+
+      const handlesInChunk = new Set<string>();
+      for (const row of parsedChunk.rows) {
+        const handle = row[handleIdx];
+        expect(handle).not.toBe("");
+        handlesInChunk.add(handle);
+      }
+
+      expect(handlesInChunk.size).toBe(chunk.productCount);
+      for (const handle of handlesInChunk) {
+        expect(handleToChunkDay.has(handle)).toBe(false);
+        handleToChunkDay.set(handle, chunk.dayNumber);
+      }
+    }
+
+    expect(handleToChunkDay.size).toBe(250);
+  });
+
+  it("HARD INVARIANT (1,000-Variant Boundary Crossing): keeps an 8-variant product crossing row 1,000 (995 + 8 = 1,003) completely intact in Day 2", () => {
+    // 199 products x 5 = 995 rows, product #200 has 8 rows (would reach 1,003), + 20 products x 5 = 100 rows => 1,103 rows total
+    const productCounts = [
+      ...new Array<number>(199).fill(5),
+      8,
+      ...new Array<number>(20).fill(5),
+    ];
+    const boundarySheet = buildSyntheticSupplierSheet(productCounts);
+    const mapping: CatalogBuilderMapping = {
+      ...autoDetectBuilderMapping(boundarySheet),
+      defaults: { ...DEFAULT_BUILDER_DEFAULTS, option1Name: "Color", option2Name: "Size" },
+    };
+
+    const result = buildShopifyCatalog(boundarySheet, mapping);
+
+    expect(result.productCount).toBe(220);
+    expect(result.variantRowCount).toBe(1103);
+    expect(result.exceedsDailyLimit).toBe(true);
+    expect(result.chunks.length).toBeGreaterThanOrEqual(2);
+    expect(result.chunks).toHaveLength(2);
+
+    // Day 1 must flush at 995 rows (199 products) so product #200 is NEVER split
+    expect(result.chunks[0].rowCount).toBe(995);
+    expect(result.chunks[0].productCount).toBe(199);
+
+    // Day 2 starts with all 8 rows of product #200 + remaining 100 rows = 108 rows (21 products)
+    expect(result.chunks[1].rowCount).toBe(108);
+    expect(result.chunks[1].productCount).toBe(21);
+
+    const totalChunkRows = result.chunks.reduce((sum, chunk) => sum + chunk.rowCount, 0);
+    expect(totalChunkRows).toBe(1103);
+
+    const boundaryHandle = "alpine-expedition-jacket-0200";
+    const handleIdx = findExactHeaderIndex(result.headers, "Handle");
+    const titleIdx = findExactHeaderIndex(result.headers, "Title");
+
+    const day1Parsed = parseCsvString(result.chunks[0].csv, result.chunks[0].fileName);
+    const day2Parsed = parseCsvString(result.chunks[1].csv, result.chunks[1].fileName);
+
+    // Product #200 appears 0 times in Day 1 and all 8 times contiguously at start of Day 2
+    expect(day1Parsed.rows.filter((r) => r[handleIdx] === boundaryHandle)).toHaveLength(0);
+    const day2BoundaryRows = day2Parsed.rows.filter((r) => r[handleIdx] === boundaryHandle);
+    expect(day2BoundaryRows).toHaveLength(8);
+    expect(day2Parsed.rows[0][handleIdx]).toBe(boundaryHandle);
+    expect(day2Parsed.rows[0][titleIdx]).toBe("Alpine Expedition Jacket 0200");
+    for (let i = 1; i < 8; i++) {
+      expect(day2Parsed.rows[i][handleIdx]).toBe(boundaryHandle);
+      expect(day2Parsed.rows[i][titleIdx]).toBe("");
+    }
+
+    // Prove ZERO Handle overlap across all chunks
+    const day1Handles = new Set(day1Parsed.rows.map((r) => r[handleIdx]));
+    const day2Handles = new Set(day2Parsed.rows.map((r) => r[handleIdx]));
+    for (const handle of day1Handles) {
+      expect(day2Handles.has(handle)).toBe(false);
+    }
+    expect(day1Handles.size + day2Handles.size).toBe(220);
+
+    // Also verify splitCatalogIntoChunks directly with a tighter limit spanning 3+ chunks
+    const smallChunks = splitCatalogIntoChunks(result.headers, result.rows.slice(0, 35), 12, "batch");
+    expect(smallChunks.length).toBeGreaterThanOrEqual(3);
+    expect(smallChunks.reduce((sum, c) => sum + c.rowCount, 0)).toBe(35);
+    const seenAcrossSmallChunks = new Set<string>();
+    for (const chunk of smallChunks) {
+      const parsed = parseCsvString(chunk.csv, chunk.fileName);
+      const uniqueInChunk = new Set(parsed.rows.map((r) => r[handleIdx]));
+      for (const h of uniqueInChunk) {
+        expect(seenAcrossSmallChunks.has(h)).toBe(false);
+        seenAcrossSmallChunks.add(h);
+      }
+    }
+  });
+
+  it("auto-detects WooCommerce-style headers and assigns Title / Default Title to optionless single-variant products", () => {
+    const wooCsv = [
+      "Parent,Name,Brand,Regular price,SKU,Stock,Attribute 1 name,Attribute 1 value(s),Attribute 2 name,Attribute 2 value(s),Images",
+      "WC-100,Summit Bottle,Northwind,34.50,WB-100,25,,,,,https://cdn.example.com/bottle.jpg",
+      "WC-200,Trail Sock,Northwind,18.00,WS-200-S,40,Color,Olive,Size,S,https://cdn.example.com/sock.jpg",
+      "WC-200,Trail Sock,Northwind,18.00,WS-200-M,35,Color,Olive,Size,M,https://cdn.example.com/sock.jpg",
+    ].join("\r\n");
+
+    const wooSheet = parseCsvString(wooCsv, "woocommerce-export.csv");
+    const mapping = autoDetectBuilderMapping(wooSheet);
+    const result = buildShopifyCatalog(wooSheet, mapping);
+
+    expect(result.productCount).toBe(2);
+    expect(result.variantRowCount).toBe(3);
+    expect(result.duplicateIssues).toHaveLength(0);
+
+    const opt1NameIdx = findExactHeaderIndex(result.headers, "Option1 Name");
+    const opt1ValIdx = findExactHeaderIndex(result.headers, "Option1 Value");
+    const opt2NameIdx = findExactHeaderIndex(result.headers, "Option2 Name");
+    const opt2ValIdx = findExactHeaderIndex(result.headers, "Option2 Value");
+    const titleIdx = findExactHeaderIndex(result.headers, "Title");
+
+    // Single-variant product without options uses Shopify's Title / Default Title convention
+    expect(result.rows[0][opt1NameIdx]).toBe("Title");
+    expect(result.rows[0][opt1ValIdx]).toBe("Default Title");
+
+    // Multi-variant WooCommerce product puts Option1/2 Name only on parent row
+    expect(result.rows[1][titleIdx]).toBe("Trail Sock");
+    expect(result.rows[1][opt1NameIdx]).toBe("Color");
+    expect(result.rows[1][opt1ValIdx]).toBe("Olive");
+    expect(result.rows[1][opt2NameIdx]).toBe("Size");
+    expect(result.rows[1][opt2ValIdx]).toBe("S");
+
+    expect(result.rows[2][titleIdx]).toBe("");
+    expect(result.rows[2][opt1NameIdx]).toBe("");
+    expect(result.rows[2][opt2NameIdx]).toBe("");
+    expect(result.rows[2][opt1ValIdx]).toBe("Olive");
+    expect(result.rows[2][opt2ValIdx]).toBe("M");
+  });
+});
+
+describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
+  it("detects all 6 seeded errors in getSampleMode3Sheet()", () => {
+    const brokenSheet = getSampleMode3Sheet();
+    const report = auditShopifyCsv(brokenSheet);
+
+    expect(report.summary.totalRows).toBe(8);
+    expect(report.summary.totalCategories).toBe(9);
+    expect(report.summary.readyForShopify).toBe(false);
+
+    const detectedCodes = new Set(report.issues.map((issue) => issue.code));
+    const expectedSeededCodes: ValidationIssueCode[] = [
+      "NON_CONTIGUOUS_HANDLES",
+      "SMART_QUOTES",
+      "INVALID_INVENTORY_POLICY",
+      "EUROPEAN_DECIMAL_COMMA",
+      "SCIENTIFIC_NOTATION_BARCODE",
+      "DUPLICATE_OPTION_COMBO",
+    ];
+    for (const code of expectedSeededCodes) {
+      expect(detectedCodes.has(code)).toBe(true);
+    }
+
+    // Verify exact counts & autoFixable flags for the 6 seeded issue types
+    const issuesOf = (code: ValidationIssueCode) => report.issues.filter((i) => i.code === code);
+    expect(issuesOf("NON_CONTIGUOUS_HANDLES")).toHaveLength(1);
+    expect(issuesOf("NON_CONTIGUOUS_HANDLES")[0].autoFixable).toBe(true);
+    expect(issuesOf("SMART_QUOTES")).toHaveLength(2);
+    expect(issuesOf("SMART_QUOTES").every((i) => i.autoFixable)).toBe(true);
+    expect(issuesOf("INVALID_INVENTORY_POLICY")).toHaveLength(1);
+    expect(issuesOf("INVALID_INVENTORY_POLICY")[0].autoFixable).toBe(true);
+    expect(issuesOf("EUROPEAN_DECIMAL_COMMA")).toHaveLength(1);
+    expect(issuesOf("EUROPEAN_DECIMAL_COMMA")[0].suggestedValue).toBe("39.95");
+    expect(issuesOf("SCIENTIFIC_NOTATION_BARCODE")).toHaveLength(1);
+    expect(issuesOf("SCIENTIFIC_NOTATION_BARCODE")[0].autoFixable).toBe(false);
+    expect(issuesOf("DUPLICATE_OPTION_COMBO")).toHaveLength(1);
+    expect(issuesOf("DUPLICATE_OPTION_COMBO")[0].autoFixable).toBe(false);
+
+    // The other 3 checks pass on the sample sheet
+    expect(issuesOf("BLANK_INVENTORY_QTY")).toHaveLength(0);
+    expect(issuesOf("HEADER_ISSUE")).toHaveLength(0);
+    expect(issuesOf("MALFORMED_IMAGE_URL")).toHaveLength(0);
+    expect(report.summary.passedCategories).toBe(3);
+  });
+
+  it("auto-fixes the 4 fixable categories (with parent row Title first on regrouping) and reaches 9/9 readyForShopify after inline cellEdits for the 2 manual issues", () => {
+    const brokenSheet = getSampleMode3Sheet();
+    const originalSnapshot = cloneSheet(brokenSheet);
+
+    // Step 1: Run automatic fixes without manual cellEdits
+    const autoFixResult = applyValidatorFixes(brokenSheet);
+
+    // Original input sheet must not be mutated
+    expect(brokenSheet).toEqual(originalSnapshot);
+
+    const { fixedSheet, afterReport } = autoFixResult;
+    const handleIdx = findExactHeaderIndex(fixedSheet.headers, "Handle");
+    const titleIdx = findExactHeaderIndex(fixedSheet.headers, "Title");
+    const bodyIdx = findExactHeaderIndex(fixedSheet.headers, "Body (HTML)");
+    const policyIdx = findExactHeaderIndex(fixedSheet.headers, "Variant Inventory Policy");
+    const priceIdx = findExactHeaderIndex(fixedSheet.headers, "Variant Price");
+
+    // 1. Non-contiguous handles became contiguous with parent row (Title populated) FIRST
+    const handlesOrder = fixedSheet.rows.map((r) => r[handleIdx]);
+    expect(handlesOrder).toEqual([
+      "glacier-ridge-3l-shell",
+      "glacier-ridge-3l-shell",
+      "glacier-ridge-3l-shell",
+      "summit-down-hoodie",
+      "summit-down-hoodie",
+      "alpine-thermal-base-layer",
+      "alpine-thermal-base-layer",
+      "alpine-thermal-base-layer",
+    ]);
+    expect(fixedSheet.rows[0][titleIdx]).toBe('Glacier Ridge 3L Shell - "All-Weather" Edition');
+    expect(fixedSheet.rows[1][titleIdx]).toBe("");
+    expect(fixedSheet.rows[2][titleIdx]).toBe("");
+
+    // 2. Curly quotes converted to straight quotes
+    expect(fixedSheet.rows[0][bodyIdx]).toContain("Men's waterproof 3-layer alpine hardshell");
+
+    // 3. Invalid inventory policy "backorder" fixed to "deny"
+    expect(fixedSheet.rows[3][policyIdx]).toBe("deny");
+
+    // 4. European decimal comma "39,95" fixed to "39.95"
+    expect(fixedSheet.rows[5][priceIdx]).toBe("39.95");
+
+    // 5. Exactly the 2 manual issues remain (scientific notation barcode + duplicate option combo)
+    expect(afterReport.summary.readyForShopify).toBe(false);
+    expect(afterReport.summary.manualCount).toBe(2);
+    expect(afterReport.summary.autoFixableCount).toBe(0);
+    expect(afterReport.issues.map((i) => i.code).sort()).toEqual([
+      "DUPLICATE_OPTION_COMBO",
+      "SCIENTIFIC_NOTATION_BARCODE",
+    ]);
+
+    // Step 2a: Apply inline cellEdits on fixedSheet using afterReport issue coordinates
+    const barcodeIssue = afterReport.issues.find((i) => i.code === "SCIENTIFIC_NOTATION_BARCODE")!;
+    const dupIssue = afterReport.issues.find((i) => i.code === "DUPLICATE_OPTION_COMBO")!;
+    expect(barcodeIssue.rowIndex).toBeDefined();
+    expect(barcodeIssue.colIndex).toBeDefined();
+    expect(dupIssue.rowIndex).toBeDefined();
+    expect(dupIssue.colIndex).toBeDefined();
+
+    const step2Edits: ValidatorCellEdit[] = [
+      {
+        rowIndex: barcodeIssue.rowIndex!,
+        colIndex: barcodeIssue.colIndex!,
+        value: "8012345678905",
+      },
+      {
+        rowIndex: dupIssue.rowIndex!,
+        colIndex: dupIssue.colIndex!,
+        value: "L",
+      },
+    ];
+    const finalResult = applyValidatorFixes(fixedSheet, { cellEdits: step2Edits });
+
+    expect(finalResult.afterReport.summary.readyForShopify).toBe(true);
+    expect(finalResult.afterReport.summary.passedCategories).toBe(9);
+    expect(finalResult.afterReport.summary.totalIssues).toBe(0);
+    expect(finalResult.afterReport.summary.errorCount).toBe(0);
+    expect(finalResult.remainingManualCount).toBe(0);
+
+    // Round-trip parsed CSV also passes 9/9 checks
+    const reparsedClean = parseCsvString(finalResult.fixedCsv, "clean-shopify.csv");
+    const roundTripAudit = auditShopifyCsv(reparsedClean);
+    expect(roundTripAudit.summary.readyForShopify).toBe(true);
+    expect(roundTripAudit.summary.passedCategories).toBe(9);
+
+    // Step 2b: Also verify single-pass applyValidatorFixes(brokenSheet, { cellEdits }) works before regrouping
+    const beforeBarcode = autoFixResult.beforeReport.issues.find(
+      (i) => i.code === "SCIENTIFIC_NOTATION_BARCODE"
+    )!;
+    const beforeDup = autoFixResult.beforeReport.issues.find(
+      (i) => i.code === "DUPLICATE_OPTION_COMBO"
+    )!;
+    const oneShotResult = applyValidatorFixes(brokenSheet, {
+      cellEdits: [
+        {
+          rowIndex: beforeBarcode.rowIndex!,
+          colIndex: beforeBarcode.colIndex!,
+          value: "8012345678905",
+        },
+        {
+          rowIndex: beforeDup.rowIndex!,
+          colIndex: beforeDup.colIndex!,
+          value: "L",
+        },
+      ],
+    });
+    expect(oneShotResult.afterReport.summary.readyForShopify).toBe(true);
+    expect(oneShotResult.afterReport.summary.passedCategories).toBe(9);
+  });
+
+  it("places parent row with Title first even when a child variant row appeared earlier in a non-contiguous Handle", () => {
+    const csv = [
+      "Handle,Title,Option1 Name,Option1 Value,Variant SKU,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy,Variant Price",
+      "split-jacket,,,L,SJ-L,shopify,5,deny,120.00",
+      "other-item,Other Item,Size,M,OI-M,shopify,3,deny,40.00",
+      "split-jacket,Split Jacket,Size,M,SJ-M,shopify,8,deny,120.00",
+    ].join("\r\n");
+
+    const sheet = parseCsvString(csv, "child-first.csv");
+    const result = applyValidatorFixes(sheet);
+
+    expect(result.afterReport.summary.readyForShopify).toBe(true);
+    expect(result.afterReport.summary.passedCategories).toBe(9);
+    // Parent row with non-empty Title must come before child row SJ-L
+    expect(result.fixedSheet.rows[0][0]).toBe("split-jacket");
+    expect(result.fixedSheet.rows[0][1]).toBe("Split Jacket");
+    expect(result.fixedSheet.rows[0][4]).toBe("SJ-M");
+    expect(result.fixedSheet.rows[1][0]).toBe("split-jacket");
+    expect(result.fixedSheet.rows[1][1]).toBe("");
+    expect(result.fixedSheet.rows[1][4]).toBe("SJ-L");
+  });
+
+  it("checks and auto-fixes BLANK_INVENTORY_QTY on shopify-tracked rows without touching untracked rows", () => {
+    const csv = [
+      "Handle,Title,Option1 Name,Option1 Value,Variant SKU,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy,Variant Price",
+      "trail-cap,Trail Cap,Size,S,TC-S,shopify,,deny,29.00",
+      "trail-cap,,,M,TC-M,, ,deny,29.00",
+      "trail-cap,,,L,TC-L,shopify,12,deny,29.00",
+    ].join("\r\n");
+
+    const sheet = parseCsvString(csv, "blank-qty.csv");
+    const before = auditShopifyCsv(sheet);
+    const blankIssues = before.issues.filter((i) => i.code === "BLANK_INVENTORY_QTY");
+
+    expect(blankIssues).toHaveLength(1);
+    expect(blankIssues[0].autoFixable).toBe(true);
+    expect(blankIssues[0].rowIndex).toBe(0);
+    expect(blankIssues[0].suggestedValue).toBe("0");
+
+    const fixed = applyValidatorFixes(sheet);
+    const qtyIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Inventory Qty");
+
+    expect(fixed.fixedSheet.rows[0][qtyIdx]).toBe("0");
+    expect(fixed.fixedSheet.rows[1][qtyIdx]).toBe(" ");
+    expect(fixed.fixedSheet.rows[2][qtyIdx]).toBe("12");
+    expect(fixed.afterReport.summary.readyForShopify).toBe(true);
+    expect(fixed.afterReport.summary.passedCategories).toBe(9);
+  });
+
+  it("checks HEADER_ISSUE for trailing whitespace, legacy Compare-at header, unknown header, and missing required Handle/Title", () => {
+    // Part A: Trailing/leading whitespace + legacy Compare-at header + unknown custom header
+    const csvWithBadHeaders = [
+      "Handle ,Title,Variant Price ,Variant Compare-at Price,Vender,Mystery Col,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy",
+      "camp-mug,Camp Mug,24.00,29.00,Northwind,custom,shopify,10,deny",
+    ].join("\r\n");
+
+    const sheetA = parseCsvString(csvWithBadHeaders, "header-issues.csv");
+    const reportA = auditShopifyCsv(sheetA);
+    const headerIssuesA = reportA.issues.filter((i) => i.code === "HEADER_ISSUE");
+
+    // Expect: "Handle " whitespace, "Variant Price " whitespace, "Variant Compare-at Price" legacy rename, "Vender" unknown w/ suggestion, "Mystery Col" unknown
+    expect(headerIssuesA.some((i) => i.currentValue === "Handle " && i.autoFixable)).toBe(true);
+    expect(headerIssuesA.some((i) => i.currentValue === "Variant Price " && i.autoFixable)).toBe(
+      true
+    );
+    expect(
+      headerIssuesA.some(
+        (i) =>
+          i.currentValue === "Variant Compare-at Price" &&
+          i.autoFixable &&
+          i.suggestedValue === "Variant Compare At Price"
+      )
+    ).toBe(true);
+    expect(
+      headerIssuesA.some(
+        (i) =>
+          i.currentValue === "Vender" && !i.autoFixable && i.suggestedValue === "Vendor"
+      )
+    ).toBe(true);
+    expect(
+      headerIssuesA.some(
+        (i) => i.currentValue === "Mystery Col" && !i.autoFixable && i.suggestedValue === undefined
+      )
+    ).toBe(true);
+
+    const fixedA = applyValidatorFixes(sheetA);
+    expect(fixedA.fixedSheet.headers[0]).toBe("Handle");
+    expect(fixedA.fixedSheet.headers[2]).toBe("Variant Price");
+    expect(fixedA.fixedSheet.headers[3]).toBe("Variant Compare At Price");
+    // Only the 2 unrecognized non-auto-fixable headers remain as warnings
+    const remainingHeaderIssues = fixedA.afterReport.issues.filter(
+      (i) => i.code === "HEADER_ISSUE"
+    );
+    expect(remainingHeaderIssues).toHaveLength(2);
+    expect(remainingHeaderIssues.every((i) => i.severity === "warning" && !i.autoFixable)).toBe(
+      true
+    );
+
+    // Part B: Missing required Handle and Title headers
+    const missingReqCsv = ["Variant SKU,Variant Price", "SKU-1,19.99"].join("\r\n");
+    const reportB = auditShopifyCsv(parseCsvString(missingReqCsv, "missing-required.csv"));
+    const headerIssuesB = reportB.issues.filter((i) => i.code === "HEADER_ISSUE");
+
+    expect(
+      headerIssuesB.some(
+        (i) => i.columnName === "Handle" && i.severity === "error" && !i.autoFixable
+      )
+    ).toBe(true);
+    expect(
+      headerIssuesB.some(
+        (i) => i.columnName === "Title" && i.severity === "error" && !i.autoFixable
+      )
+    ).toBe(true);
+    expect(reportB.summary.readyForShopify).toBe(false);
+  });
+
+  it("checks and auto-fixes MALFORMED_IMAGE_URL for bare-domain/protocol-relative URLs while flagging unfixable URLs as manual errors", () => {
+    const csv = [
+      "Handle,Title,Option1 Name,Option1 Value,Variant SKU,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy,Variant Price,Image Src,Variant Image",
+      "daypack,Daypack,Color,Blue,DP-BLU,shopify,10,deny,89.00,cdn.example.com/a.jpg,//cdn.example.com/variant-blue.jpg",
+      "daypack,,,Red,DP-RED,shopify,8,deny,89.00,not a url,https://cdn.example.com/valid-red.jpg",
+    ].join("\r\n");
+
+    const sheet = parseCsvString(csv, "malformed-images.csv");
+    const before = auditShopifyCsv(sheet);
+    const imgIssues = before.issues.filter((i) => i.code === "MALFORMED_IMAGE_URL");
+
+    expect(imgIssues).toHaveLength(3);
+
+    const bareDomainIssue = imgIssues.find((i) => i.currentValue === "cdn.example.com/a.jpg");
+    expect(bareDomainIssue).toBeDefined();
+    expect(bareDomainIssue?.autoFixable).toBe(true);
+    expect(bareDomainIssue?.suggestedValue).toBe("https://cdn.example.com/a.jpg");
+
+    const protoRelIssue = imgIssues.find(
+      (i) => i.currentValue === "//cdn.example.com/variant-blue.jpg"
+    );
+    expect(protoRelIssue).toBeDefined();
+    expect(protoRelIssue?.autoFixable).toBe(true);
+    expect(protoRelIssue?.suggestedValue).toBe("https://cdn.example.com/variant-blue.jpg");
+
+    const unfixableIssue = imgIssues.find((i) => i.currentValue === "not a url");
+    expect(unfixableIssue).toBeDefined();
+    expect(unfixableIssue?.autoFixable).toBe(false);
+    expect(unfixableIssue?.severity).toBe("error");
+    expect(unfixableIssue?.suggestedValue).toBeUndefined();
+
+    // Auto-fix converts the two fixable URLs while keeping "not a url" as a manual error
+    const fixed = applyValidatorFixes(sheet);
+    const imgSrcIdx = findHeaderIndex(fixed.fixedSheet.headers, "Image Src");
+    const varImgIdx = findHeaderIndex(fixed.fixedSheet.headers, "Variant Image");
+
+    expect(fixed.fixedSheet.rows[0][imgSrcIdx]).toBe("https://cdn.example.com/a.jpg");
+    expect(fixed.fixedSheet.rows[0][varImgIdx]).toBe("https://cdn.example.com/variant-blue.jpg");
+    expect(fixed.fixedSheet.rows[1][imgSrcIdx]).toBe("not a url");
+    expect(fixed.afterReport.summary.readyForShopify).toBe(false);
+
+    const remainingImgIssues = fixed.afterReport.issues.filter(
+      (i) => i.code === "MALFORMED_IMAGE_URL"
+    );
+    expect(remainingImgIssues).toHaveLength(1);
+    expect(remainingImgIssues[0].currentValue).toBe("not a url");
+
+    // Inline manual edit fixes the unfixable URL -> 9/9 readyForShopify
+    const fullyClean = applyValidatorFixes(fixed.fixedSheet, {
+      cellEdits: [
+        {
+          rowIndex: remainingImgIssues[0].rowIndex!,
+          colIndex: remainingImgIssues[0].colIndex!,
+          value: "https://cdn.example.com/fixed-red.jpg",
+        },
+      ],
+    });
+    expect(fullyClean.afterReport.summary.readyForShopify).toBe(true);
+    expect(fullyClean.afterReport.summary.passedCategories).toBe(9);
+  });
+
+  it("supports selective auto-fix categories and custom defaultInventoryPolicy ('continue')", () => {
+    const brokenSheet = getSampleMode3Sheet();
+
+    const policyOnly = applyValidatorFixes(brokenSheet, {
+      categories: ["INVALID_INVENTORY_POLICY"],
+      defaultInventoryPolicy: "continue",
+    });
+
+    const policyIdx = findExactHeaderIndex(
+      policyOnly.fixedSheet.headers,
+      "Variant Inventory Policy"
+    );
+    const priceIdx = findExactHeaderIndex(policyOnly.fixedSheet.headers, "Variant Price");
+
+    // Policy fixed to "continue" instead of "deny"
+    expect(policyOnly.fixedSheet.rows[2][policyIdx]).toBe("continue");
+    expect(
+      policyOnly.afterReport.issues.filter((i) => i.code === "INVALID_INVENTORY_POLICY")
+    ).toHaveLength(0);
+
+    // Unselected categories remain untouched (e.g., EU decimal comma "39,95" and non-contiguous handles)
+    expect(policyOnly.fixedSheet.rows[5][priceIdx]).toBe("39,95");
+    expect(
+      policyOnly.afterReport.issues.filter((i) => i.code === "EUROPEAN_DECIMAL_COMMA")
+    ).toHaveLength(1);
+    expect(
+      policyOnly.afterReport.issues.filter((i) => i.code === "NON_CONTIGUOUS_HANDLES")
+    ).toHaveLength(1);
+  });
+});
