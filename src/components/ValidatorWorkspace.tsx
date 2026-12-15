@@ -22,6 +22,7 @@ import {
 import {
   type ParsedSheet,
   downloadCsvFile,
+  findHeaderIndex,
   serializeToCsv,
 } from "@/lib/shopifySchema";
 import {
@@ -215,6 +216,11 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
     if (!originalSheet) return null;
     return auditShopifyCsv(originalSheet);
   }, [originalSheet]);
+
+  const hasInventoryQtyColumn = useMemo(() => {
+    if (!workingSheet) return false;
+    return findHeaderIndex(workingSheet.headers, "Variant Inventory Qty") !== -1;
+  }, [workingSheet]);
 
   const loadNewSheet = useCallback((nextSheet: ParsedSheet) => {
     setOriginalSheet(nextSheet);
@@ -918,6 +924,27 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                 </span>
               </div>
             )}
+
+            {/* Multi-Location Store Notice (when Variant Inventory Qty column is present) */}
+            {hasInventoryQtyColumn ? (
+              <div
+                id="validator-multilocation-notice"
+                role="note"
+                className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs sm:text-sm text-amber-950"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+                <p className="leading-relaxed">
+                  <span className="font-semibold">
+                    Multi-Location Store Notice:
+                  </span>{" "}
+                  If your Shopify store uses 2+ warehouses or fulfillment app
+                  locations, Shopify&apos;s Product CSV ignores stock quantity
+                  updates. Export the separate Inventory CSV below and upload it
+                  under{" "}
+                  <span className="font-semibold">Products &gt; Inventory</span>.
+                </p>
+              </div>
+            ) : null}
 
             {/* 4 Summary KPI Cards */}
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

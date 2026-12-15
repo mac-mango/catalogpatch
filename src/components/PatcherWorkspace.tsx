@@ -17,7 +17,10 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  ImageOff,
   Link2,
+  MapPin,
+  PackageCheck,
   PackagePlus,
   RotateCcw,
   Save,
@@ -45,8 +48,10 @@ import {
   buildSafePatchedSheet,
   computePatchedPrice,
   exportChangeLogCsv,
+  exportInventoryOnlyCsv,
   exportNewSupplierSkusCsv,
   exportSafePatchCsv,
+  isImageColumnHeader,
   loadSupplierPresets,
   runPatchDiff,
   saveSupplierPresets,
@@ -288,6 +293,8 @@ export function PatcherWorkspace({
 
   const [isPricingOpen, setIsPricingOpen] = useState(false);
   const [showSafetyDetails, setShowSafetyDetails] = useState(false);
+  const [stripImageColumns, setStripImageColumns] = useState(true);
+  const [inventoryLocation, setInventoryLocation] = useState("Shop location");
 
   const [multiplierInput, setMultiplierInput] = useState(
     String(DEFAULT_PRICING_RULES.multiplier)
@@ -508,13 +515,22 @@ export function PatcherWorkspace({
 
   const patchedSheet = useMemo(() => {
     if (!storeSheet || !diffResult) return null;
-    return buildSafePatchedSheet(storeSheet, diffResult);
-  }, [storeSheet, diffResult]);
+    return buildSafePatchedSheet(storeSheet, diffResult, {
+      stripImageColumns,
+    });
+  }, [storeSheet, diffResult, stripImageColumns]);
 
   const safetyReport = useMemo(() => {
     if (!storeSheet || !patchedSheet) return null;
-    return verifySafetyInvariants(storeSheet, patchedSheet);
-  }, [storeSheet, patchedSheet]);
+    return verifySafetyInvariants(storeSheet, patchedSheet, {
+      stripImageColumns,
+    });
+  }, [storeSheet, patchedSheet, stripImageColumns]);
+
+  const strippedImageColCount = useMemo(() => {
+    if (!storeSheet) return 0;
+    return storeSheet.headers.filter((h) => isImageColumnHeader(h)).length;
+  }, [storeSheet]);
 
   const filterCounts = useMemo(() => {
     if (!diffResult) {
@@ -683,11 +699,28 @@ export function PatcherWorkspace({
 
   const handleDownloadPatchedCsv = () => {
     if (!storeSheet || !diffResult) return;
-    const csv = exportSafePatchCsv(storeSheet, diffResult);
+    const csv = exportSafePatchCsv(storeSheet, diffResult, {
+      stripImageColumns,
+    });
     const fileName = buildCsvExportName("patched", storeSheet.fileName);
     downloadCsvFile(csv, fileName);
     onNotify(
-      `Downloaded ${fileName} (${diffResult.summary.totalChangedRows} updated rows • structure locked)`
+      stripImageColumns
+        ? `Downloaded ${fileName} (${diffResult.summary.totalChangedRows} updated rows • image columns stripped)`
+        : `Downloaded ${fileName} (${diffResult.summary.totalChangedRows} updated rows • image rows locked & preserved)`
+    );
+  };
+
+  const handleDownloadInventoryCsv = () => {
+    if (!storeSheet || !diffResult || diffResult.summary.stockChanged === 0) {
+      return;
+    }
+    const location = inventoryLocation.trim() || "Shop location";
+    const csv = exportInventoryOnlyCsv(storeSheet, diffResult, location);
+    const fileName = buildCsvExportName("inventory", storeSheet.fileName);
+    downloadCsvFile(csv, fileName);
+    onNotify(
+      `Exported ${diffResult.summary.stockChanged} stock update${diffResult.summary.stockChanged === 1 ? "" : "s"} for "${location}" to ${fileName}`
     );
   };
 
@@ -1626,14 +1659,18 @@ export function PatcherWorkspace({
                 )}
                 <p className="text-xs sm:text-sm font-semibold leading-snug">
                   Safety Lock Active: Row order locked • Handles untouched •
-                  Option1/2/3 untouched • Image rows untouched
+                  Option1/2/3 untouched •{" "}
+                  {stripImageColumns
+                    ? "Image columns stripped — zero media duplication risk"
+                    : "Image rows locked & preserved"}
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <span className="inline-flex items-center rounded-full border border-emerald-300/80 bg-white px-2.5 py-0.5 font-data text-xs font-semibold text-emerald-800 whitespace-nowrap">
-                  {diffResult.summary.imageOnlyRows} image-only row
-                  {diffResult.summary.imageOnlyRows === 1 ? "" : "s"} locked
+                  {stripImageColumns
+                    ? `${strippedImageColCount} image col${strippedImageColCount === 1 ? "" : "s"} stripped • ${diffResult.summary.imageOnlyRows} image row${diffResult.summary.imageOnlyRows === 1 ? "" : "s"} dropped`
+                    : `${diffResult.summary.imageOnlyRows} image-only row${diffResult.summary.imageOnlyRows === 1 ? "" : "s"} locked & preserved`}
                 </span>
                 <button
                   type="button"
@@ -1885,7 +1922,40 @@ export function PatcherWorkspace({
           </section>
 
           {/* 7. Export Action Bar (Prominent & Sticky-Friendly) */}
-          <section className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs">
+          <section className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs space-y-4">
+            {/* Safe Overwrite Toggle: Strip Image Columns (checked by default) */}
+            <div className="flex flex-col gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <label
+                htmlFor="patcher-strip-images-toggle"
+                className="flex items-start gap-2.5 text-xs sm:text-sm font-medium text-slate-900 cursor-pointer"
+              >
+                <input
+                  id="patcher-strip-images-toggle"
+                  type="checkbox"
+                  checked={stripImageColumns}
+                  onChange={(e) => setStripImageColumns(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0"
+                />
+                <span className="leading-snug">
+                  <span className="font-semibold text-slate-900">
+                    Strip Image Columns
+                  </span>{" "}
+                  <span className="text-slate-700">
+                    (Recommended — prevents Shopify from reprocessing/duplicating
+                    media URLs on overwrite)
+                  </span>
+                </span>
+              </label>
+
+              <span className="inline-flex items-center gap-1.5 self-start sm:self-center shrink-0 rounded-full border border-emerald-200 bg-white px-2.5 py-1 font-data text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
+                <ImageOff className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                {stripImageColumns
+                  ? `${patchedSheet?.headers.length ?? 0} cols • ${patchedSheet?.rows.length ?? 0} variant rows`
+                  : `${patchedSheet?.headers.length ?? 0} cols • ${patchedSheet?.rows.length ?? 0} rows (images kept)`}
+              </span>
+            </div>
+
+            {/* Primary & Secondary Product CSV Export Actions */}
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
@@ -1960,6 +2030,68 @@ export function PatcherWorkspace({
                 </div>
               ) : null}
             </div>
+
+            {/* Multi-Location Inventory Notice & Inventory-Only CSV Export (when stock changes exist) */}
+            {diffResult.summary.stockChanged > 0 ? (
+              <div
+                id="patcher-multilocation-notice"
+                className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3.5 space-y-3"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+                  <p className="text-xs sm:text-sm text-amber-950 leading-relaxed">
+                    <span className="font-semibold">
+                      Multi-Location Store Notice:
+                    </span>{" "}
+                    If your Shopify store uses 2+ warehouses or fulfillment app
+                    locations, Shopify&apos;s Product CSV ignores stock quantity
+                    updates. Export the separate Inventory CSV below and upload
+                    it under{" "}
+                    <span className="font-semibold">Products &gt; Inventory</span>
+                    .
+                  </p>
+                </div>
+
+                <div className="flex flex-col gap-2.5 border-t border-amber-200/80 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-300/80 bg-white px-2.5 py-1.5">
+                      <MapPin className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                      <label
+                        htmlFor="patcher-inventory-location-input"
+                        className="text-xs font-semibold text-slate-700 whitespace-nowrap"
+                      >
+                        Location
+                      </label>
+                      <input
+                        id="patcher-inventory-location-input"
+                        type="text"
+                        value={inventoryLocation}
+                        onChange={(e) => setInventoryLocation(e.target.value)}
+                        placeholder="Shop location"
+                        className="w-40 sm:w-48 border-l border-slate-200 pl-2 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      id="patcher-export-inventory-csv-btn"
+                      type="button"
+                      onClick={handleDownloadInventoryCsv}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3.5 py-2 text-xs font-semibold text-amber-950 shadow-2xs hover:bg-amber-100/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-1 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <PackageCheck className="h-4 w-4 shrink-0 text-amber-700" />
+                      Export Inventory-Only CSV
+                      <span className="rounded-full bg-amber-100 border border-amber-200 px-1.5 py-0.5 font-data text-[11px] font-bold text-amber-900">
+                        {diffResult.summary.stockChanged}
+                      </span>
+                    </button>
+                  </div>
+
+                  <span className="font-data text-[11px] text-amber-900/80">
+                    Updated SKUs only • Raw string SKUs preserved
+                  </span>
+                </div>
+              </div>
+            ) : null}
           </section>
 
           {/* 6. Live Dry-Run Visual Diff Table */}

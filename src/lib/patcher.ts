@@ -135,6 +135,46 @@ export interface PatchDiffResult {
   };
 }
 
+export const SHOPIFY_IMAGE_STRIP_HEADERS = [
+  "Image Src",
+  "Image Position",
+  "Image Alt Text",
+  "Variant Image",
+] as const;
+
+export const SHOPIFY_INVENTORY_CSV_HEADERS = [
+  "Handle",
+  "Title",
+  "Option1 Name",
+  "Option1 Value",
+  "Option2 Name",
+  "Option2 Value",
+  "Option3 Name",
+  "Option3 Value",
+  "SKU",
+  "HS Code",
+  "COO",
+  "Location",
+  "Available",
+] as const;
+
+export interface SafePatchExportOptions {
+  /**
+   * When true, exclude Image Src, Image Position, Image Alt Text, and Variant Image
+   * columns and drop pure image-only rows so Shopify does not reprocess or duplicate
+   * media URLs on overwrite.
+   */
+  stripImageColumns?: boolean;
+}
+
+const IMAGE_STRIP_HEADER_SET = new Set(
+  SHOPIFY_IMAGE_STRIP_HEADERS.map((h) => h.toLowerCase())
+);
+
+export function isImageColumnHeader(header: string): boolean {
+  return IMAGE_STRIP_HEADER_SET.has(header.trim().toLowerCase());
+}
+
 const PRESETS_STORAGE_KEY = "catalogpatch_supplier_presets_v1";
 
 function findMatchingHeader(
@@ -957,14 +997,53 @@ export function runPatchDiff(
   };
 }
 
+function isStoreRowImageOnly(
+  headers: string[],
+  row: string[],
+  storeMatchCol?: string
+): boolean {
+  const matchIdx = storeMatchCol
+    ? resolveHeaderIndex(headers, storeMatchCol)
+    : -1;
+  const skuIdx = findHeaderIndex(headers, "Variant SKU");
+  const barcodeIdx = findHeaderIndex(headers, "Variant Barcode");
+  const opt1Idx = findHeaderIndex(headers, "Option1 Value");
+  const opt2Idx = findHeaderIndex(headers, "Option2 Value");
+  const opt3Idx = findHeaderIndex(headers, "Option3 Value");
+  const priceIdx = findHeaderIndex(headers, "Variant Price");
+
+  const rawMatch = matchIdx >= 0 ? (row[matchIdx] ?? "") : "";
+  const rawSku = skuIdx >= 0 ? (row[skuIdx] ?? "") : "";
+  const rawBarcode = barcodeIdx >= 0 ? (row[barcodeIdx] ?? "") : "";
+  const opt1Val = opt1Idx >= 0 ? (row[opt1Idx] ?? "") : "";
+  const opt2Val = opt2Idx >= 0 ? (row[opt2Idx] ?? "") : "";
+  const opt3Val = opt3Idx >= 0 ? (row[opt3Idx] ?? "") : "";
+  const oldPrice = priceIdx >= 0 ? (row[priceIdx] ?? "") : "";
+
+  return (
+    rawMatch.trim() === "" &&
+    rawSku.trim() === "" &&
+    rawBarcode.trim() === "" &&
+    opt1Val.trim() === "" &&
+    opt2Val.trim() === "" &&
+    opt3Val.trim() === "" &&
+    oldPrice.trim() === ""
+  );
+}
+
 /**
  * Produce the safe-patched Shopify sheet by mutating ONLY mapped numeric cells
- * on eligible rows while keeping row count, row order, locked columns,
- * non-mapped columns, and image-only rows 100% byte-for-byte identical.
+ * on eligible rows while keeping row order, Handles, Option columns, and
+ * non-mapped columns byte-for-byte identical.
+ *
+ * When `options.stripImageColumns` is true, excludes `Image Src`, `Image Position`,
+ * `Image Alt Text`, and `Variant Image` columns and drops pure image-only rows so
+ * Shopify does not reprocess or duplicate media URLs on overwrite.
  */
 export function buildSafePatchedSheet(
   storeSheet: ParsedSheet,
-  diffResult: PatchDiffResult
+  diffResult: PatchDiffResult,
+  options?: SafePatchExportOptions
 ): ParsedSheet {
   const headers = [...storeSheet.headers];
   const rows = storeSheet.rows.map((row) => [...row]);
@@ -1047,6 +1126,38 @@ export function buildSafePatchedSheet(
     }
   }
 
+  if (options?.stripImageColumns) {
+    const keptColIndices: number[] = [];
+    for (let c = 0; c < headers.length; c++) {
+      if (!isImageColumnHeader(headers[c])) {
+        keptColIndices.push(c);
+      }
+    }
+
+    const strippedHeaders = keptColIndices.map((c) => headers[c]);
+    const strippedRows: string[][] = [];
+
+    for (let r = 0; r < rows.length; r++) {
+      if (
+        isStoreRowImageOnly(
+          storeSheet.headers,
+          storeSheet.rows[r],
+          diffResult.mapping.storeMatchCol
+        )
+      ) {
+        continue;
+      }
+      strippedRows.push(keptColIndices.map((c) => rows[r][c]));
+    }
+
+    return {
+      fileName: storeSheet.fileName,
+      headers: strippedHeaders,
+      rows: strippedRows,
+      sourceFormat: storeSheet.sourceFormat,
+    };
+  }
+
   return {
     fileName: storeSheet.fileName,
     headers,
@@ -1060,8 +1171,105 @@ export function buildSafePatchedSheet(
  */
 export function verifySafetyInvariants(
   original: ParsedSheet,
-  patched: ParsedSheet
+  patched: ParsedSheet,
+  options?: SafePatchExportOptions
 ): { safe: boolean; checks: { label: string; passed: boolean }[] } {
+  if (options?.stripImageColumns) {
+    const expectedKeptColIndices: number[] = [];
+    let strippedColCount = 0;
+    for (let c = 0; c < original.headers.length; c++) {
+      if (isImageColumnHeader(original.headers[c])) {
+        strippedColCount++;
+      } else {
+        expectedKeptColIndices.push(c);
+      }
+    }
+
+    const expectedHeaders = expectedKeptColIndices.map(
+      (c) => original.headers[c]
+    );
+    const expectedKeptRowIndices: number[] = [];
+    for (let r = 0; r < original.rows.length; r++) {
+      if (!isStoreRowImageOnly(original.headers, original.rows[r])) {
+        expectedKeptRowIndices.push(r);
+      }
+    }
+
+    const droppedImageRows = original.rows.length - expectedKeptRowIndices.length;
+    const rowCountEqual = patched.rows.length === expectedKeptRowIndices.length;
+    const noImageHeadersLeft = patched.headers.every(
+      (h) => !isImageColumnHeader(h)
+    );
+    const nonImageHeadersEqual =
+      noImageHeadersLeft &&
+      patched.headers.length === expectedHeaders.length &&
+      patched.headers.every((h, idx) => h === expectedHeaders[idx]);
+
+    const checkStrippedColumnsEqual = (columnNames: readonly string[]): boolean => {
+      if (!rowCountEqual || !nonImageHeadersEqual) return false;
+      const pairs = columnNames
+        .map((name) => ({
+          origIdx: findExactHeaderIndex(original.headers, name),
+          patchedIdx: findExactHeaderIndex(patched.headers, name),
+        }))
+        .filter((p) => p.origIdx !== -1);
+
+      if (pairs.some((p) => p.patchedIdx === -1)) return false;
+
+      for (let i = 0; i < expectedKeptRowIndices.length; i++) {
+        const origRow = original.rows[expectedKeptRowIndices[i]];
+        const patchedRow = patched.rows[i];
+        for (const { origIdx, patchedIdx } of pairs) {
+          if ((origRow[origIdx] ?? "") !== (patchedRow[patchedIdx] ?? "")) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    const handleAndOrderEqual = checkStrippedColumnsEqual(["Handle"]);
+    const optionsEqual = checkStrippedColumnsEqual([
+      "Option1 Name",
+      "Option1 Value",
+      "Option2 Name",
+      "Option2 Value",
+      "Option3 Name",
+      "Option3 Value",
+    ]);
+    const noBlankImageRows = patched.rows.every(
+      (row) => !isStoreRowImageOnly(patched.headers, row)
+    );
+
+    const checks: { label: string; passed: boolean }[] = [
+      {
+        label: `Variant rows preserved (${patched.rows.length} variants • ${droppedImageRows} image-only row${droppedImageRows === 1 ? "" : "s"} dropped)`,
+        passed: rowCountEqual,
+      },
+      {
+        label: `Image columns stripped (${strippedColCount} media col${strippedColCount === 1 ? "" : "s"} excluded) — zero media duplication risk`,
+        passed: nonImageHeadersEqual,
+      },
+      {
+        label: "Handle & variant row order byte-for-byte identical",
+        passed: handleAndOrderEqual,
+      },
+      {
+        label: "Option1/2/3 Name & Value byte-for-byte identical",
+        passed: optionsEqual,
+      },
+      {
+        label: "No blank image-only rows exported",
+        passed: noBlankImageRows,
+      },
+    ];
+
+    return {
+      safe: checks.every((c) => c.passed),
+      checks,
+    };
+  }
+
   const rowCountEqual = original.rows.length === patched.rows.length;
   const headersEqual =
     original.headers.length === patched.headers.length &&
@@ -1152,7 +1360,7 @@ export function verifySafetyInvariants(
       passed: imagesEqual,
     },
     {
-      label: "Image-only rows 100% untouched",
+      label: "Image rows locked & preserved",
       passed: imageOnlyRowsUntouched,
     },
   ];
@@ -1168,10 +1376,176 @@ export function verifySafetyInvariants(
  */
 export function exportSafePatchCsv(
   storeSheet: ParsedSheet,
-  diffResult: PatchDiffResult
+  diffResult: PatchDiffResult,
+  options?: SafePatchExportOptions
 ): string {
-  const patched = buildSafePatchedSheet(storeSheet, diffResult);
+  const patched = buildSafePatchedSheet(storeSheet, diffResult, options);
   return serializeToCsv(patched.headers, patched.rows);
+}
+
+/**
+ * Build a Shopify-compliant multi-location Inventory CSV containing only rows
+ * whose stock quantity changed, preserving raw string SKUs and carrying forward
+ * parent Title and Option1/2/3 Names per Handle.
+ */
+export function buildInventoryOnlySheet(
+  storeSheet: ParsedSheet,
+  diffResult: PatchDiffResult,
+  locationName = "Shop location"
+): ParsedSheet {
+  const headers = [...SHOPIFY_INVENTORY_CSV_HEADERS];
+  const storeHeaders = storeSheet.headers;
+
+  const handleIdx = findHeaderIndex(storeHeaders, "Handle");
+  const titleIdx = findHeaderIndex(storeHeaders, "Title");
+  const opt1NameIdx = findHeaderIndex(storeHeaders, "Option1 Name");
+  const opt1ValIdx = findHeaderIndex(storeHeaders, "Option1 Value");
+  const opt2NameIdx = findHeaderIndex(storeHeaders, "Option2 Name");
+  const opt2ValIdx = findHeaderIndex(storeHeaders, "Option2 Value");
+  const opt3NameIdx = findHeaderIndex(storeHeaders, "Option3 Name");
+  const opt3ValIdx = findHeaderIndex(storeHeaders, "Option3 Value");
+  const skuIdx = findHeaderIndex(storeHeaders, "Variant SKU");
+  const fallbackMatchIdx = resolveHeaderIndex(
+    storeHeaders,
+    diffResult.mapping.storeMatchCol
+  );
+  const effectiveSkuIdx = skuIdx >= 0 ? skuIdx : fallbackMatchIdx;
+
+  const hsCodeCol = findMatchingHeader(storeHeaders, [
+    "HS Code",
+    "Harmonized System Code",
+    "Variant HS Code",
+  ]);
+  const hsCodeIdx = hsCodeCol ? resolveHeaderIndex(storeHeaders, hsCodeCol) : -1;
+
+  const cooCol = findMatchingHeader(storeHeaders, [
+    "COO",
+    "Country of Origin",
+    "Country/Region of Origin",
+  ]);
+  const cooIdx = cooCol ? resolveHeaderIndex(storeHeaders, cooCol) : -1;
+
+  // Carry forward parent Title and Option1/2/3 Name per Handle
+  const handleParentMeta = new Map<
+    string,
+    { title: string; opt1Name: string; opt2Name: string; opt3Name: string }
+  >();
+
+  for (const row of storeSheet.rows) {
+    const handle = handleIdx >= 0 ? (row[handleIdx] ?? "").trim() : "";
+    if (!handle) continue;
+    const existing = handleParentMeta.get(handle) ?? {
+      title: "",
+      opt1Name: "",
+      opt2Name: "",
+      opt3Name: "",
+    };
+    const rowTitle = titleIdx >= 0 ? (row[titleIdx] ?? "") : "";
+    const rowOpt1Name = opt1NameIdx >= 0 ? (row[opt1NameIdx] ?? "") : "";
+    const rowOpt2Name = opt2NameIdx >= 0 ? (row[opt2NameIdx] ?? "") : "";
+    const rowOpt3Name = opt3NameIdx >= 0 ? (row[opt3NameIdx] ?? "") : "";
+
+    if (!existing.title && rowTitle.trim() !== "") existing.title = rowTitle;
+    if (!existing.opt1Name && rowOpt1Name.trim() !== "") {
+      existing.opt1Name = rowOpt1Name;
+    }
+    if (!existing.opt2Name && rowOpt2Name.trim() !== "") {
+      existing.opt2Name = rowOpt2Name;
+    }
+    if (!existing.opt3Name && rowOpt3Name.trim() !== "") {
+      existing.opt3Name = rowOpt3Name;
+    }
+    handleParentMeta.set(handle, existing);
+  }
+
+  const normalizedLocation = locationName.trim() || "Shop location";
+  const rows: string[][] = [];
+
+  for (const diffRow of diffResult.rows) {
+    if (!diffRow.stockChanged) continue;
+    if (diffRow.rowIndex < 0 || diffRow.rowIndex >= storeSheet.rows.length) {
+      continue;
+    }
+
+    const origRow = storeSheet.rows[diffRow.rowIndex];
+    const handle = handleIdx >= 0 ? (origRow[handleIdx] ?? "") : diffRow.handle;
+    const parentMeta = handleParentMeta.get(handle.trim());
+
+    const rowTitle = titleIdx >= 0 ? (origRow[titleIdx] ?? "") : "";
+    const title =
+      rowTitle.trim() !== ""
+        ? rowTitle
+        : (parentMeta?.title ?? diffRow.productTitle);
+
+    const opt1Val = opt1ValIdx >= 0 ? (origRow[opt1ValIdx] ?? "") : "";
+    const opt2Val = opt2ValIdx >= 0 ? (origRow[opt2ValIdx] ?? "") : "";
+    const opt3Val = opt3ValIdx >= 0 ? (origRow[opt3ValIdx] ?? "") : "";
+
+    const rawOpt1Name = opt1NameIdx >= 0 ? (origRow[opt1NameIdx] ?? "") : "";
+    const rawOpt2Name = opt2NameIdx >= 0 ? (origRow[opt2NameIdx] ?? "") : "";
+    const rawOpt3Name = opt3NameIdx >= 0 ? (origRow[opt3NameIdx] ?? "") : "";
+
+    const opt1Name =
+      rawOpt1Name.trim() !== ""
+        ? rawOpt1Name
+        : opt1Val.trim() !== ""
+          ? (parentMeta?.opt1Name ?? "")
+          : "";
+    const opt2Name =
+      rawOpt2Name.trim() !== ""
+        ? rawOpt2Name
+        : opt2Val.trim() !== ""
+          ? (parentMeta?.opt2Name ?? "")
+          : "";
+    const opt3Name =
+      rawOpt3Name.trim() !== ""
+        ? rawOpt3Name
+        : opt3Val.trim() !== ""
+          ? (parentMeta?.opt3Name ?? "")
+          : "";
+
+    // Preserve raw string SKU exactly as present in File A
+    const rawSku =
+      effectiveSkuIdx >= 0 ? (origRow[effectiveSkuIdx] ?? "") : diffRow.sku;
+    const hsCode = hsCodeIdx >= 0 ? (origRow[hsCodeIdx] ?? "") : "";
+    const coo = cooIdx >= 0 ? (origRow[cooIdx] ?? "") : "";
+
+    rows.push([
+      handle,
+      title,
+      opt1Name,
+      opt1Val,
+      opt2Name,
+      opt2Val,
+      opt3Name,
+      opt3Val,
+      rawSku,
+      hsCode,
+      coo,
+      normalizedLocation,
+      diffRow.newQty,
+    ]);
+  }
+
+  return {
+    fileName: `inventory-${storeSheet.fileName}`,
+    headers,
+    rows,
+    sourceFormat: "csv",
+  };
+}
+
+/**
+ * Export Shopify-compliant Inventory CSV for Products > Inventory import
+ * (RFC 4180 UTF-8, updated SKU rows only, raw string SKUs preserved).
+ */
+export function exportInventoryOnlyCsv(
+  storeSheet: ParsedSheet,
+  diffResult: PatchDiffResult,
+  locationName = "Shop location"
+): string {
+  const sheet = buildInventoryOnlySheet(storeSheet, diffResult, locationName);
+  return serializeToCsv(sheet.headers, sheet.rows);
 }
 
 /**

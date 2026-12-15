@@ -8,11 +8,15 @@ import {
 } from "../catalogBuilder";
 import {
   DEFAULT_PRICING_RULES,
+  SHOPIFY_IMAGE_STRIP_HEADERS,
+  SHOPIFY_INVENTORY_CSV_HEADERS,
   applySmartRounding,
   autoDetectPatcherMapping,
+  buildInventoryOnlySheet,
   buildSafePatchedSheet,
   computePatchedPrice,
   exportChangeLogCsv,
+  exportInventoryOnlyCsv,
   exportNewSupplierSkusCsv,
   exportSafePatchCsv,
   runPatchDiff,
@@ -701,6 +705,167 @@ describe("Mode 1: Safe Price & Stock Patcher Hard Invariants", () => {
     );
     expect(diffExact.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.matched).toBe(false);
     expect(diffExact.rows.find((r) => r.sku === "NW-GRS-NVY-M")?.newPrice).toBe("249.00");
+  });
+
+  it("strips Image Src, Image Position, Image Alt Text, and Variant Image columns and drops pure image-only rows when stripImageColumns is enabled", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    // Inject a Variant Image column to verify all 4 media columns are excluded
+    const storeWithVariantImage: ParsedSheet = {
+      ...cloneSheet(storeSheet),
+      headers: [...storeSheet.headers, "Variant Image"],
+      rows: storeSheet.rows.map((row, idx) => [
+        ...row,
+        idx === 0 ? "https://cdn.northwindgear.example/images/variant-navy-m.jpg" : "",
+      ]),
+    };
+
+    const mapping = autoDetectPatcherMapping(storeWithVariantImage, supplierSheet);
+    const diff = runPatchDiff(
+      storeWithVariantImage,
+      supplierSheet,
+      mapping,
+      DEFAULT_PRICING_RULES
+    );
+
+    const strippedSheet = buildSafePatchedSheet(storeWithVariantImage, diff, {
+      stripImageColumns: true,
+    });
+
+    // 18 input rows minus 3 pure image-only rows === 15 variant rows
+    expect(strippedSheet.rows).toHaveLength(15);
+    // All 4 image columns removed (31 -> 27 columns)
+    expect(strippedSheet.headers).toHaveLength(storeWithVariantImage.headers.length - 4);
+    for (const imgCol of SHOPIFY_IMAGE_STRIP_HEADERS) {
+      expect(strippedSheet.headers).not.toContain(imgCol);
+    }
+
+    // Safety invariant verifier must pass in strip mode
+    const safety = verifySafetyInvariants(storeWithVariantImage, strippedSheet, {
+      stripImageColumns: true,
+    });
+    expect(safety.safe).toBe(true);
+    expect(safety.checks.every((c) => c.passed)).toBe(true);
+    expect(
+      safety.checks.some((c) =>
+        c.label.includes("zero media duplication risk")
+      )
+    ).toBe(true);
+
+    // Round-trip CSV check: no blank rows, prices updated, Handles/Options preserved
+    const csv = exportSafePatchCsv(storeWithVariantImage, diff, {
+      stripImageColumns: true,
+    });
+    const reparsed = parseCsvString(csv, "stripped-patched.csv");
+    expect(reparsed.rows).toHaveLength(15);
+    for (const imgCol of SHOPIFY_IMAGE_STRIP_HEADERS) {
+      expect(reparsed.headers).not.toContain(imgCol);
+    }
+    const skuIdx = findExactHeaderIndex(reparsed.headers, "Variant SKU");
+    const priceIdx = findExactHeaderIndex(reparsed.headers, "Variant Price");
+    expect(reparsed.rows.every((r) => r[skuIdx].trim() !== "")).toBe(true);
+    const nvyM = reparsed.rows.find((r) => r[skuIdx] === "NW-GRS-NVY-M");
+    expect(nvyM?.[priceIdx]).toBe("269.00");
+
+    // When unchecked (stripImageColumns: false), preserves all 18 rows and all image columns
+    const preservedSheet = buildSafePatchedSheet(storeWithVariantImage, diff, {
+      stripImageColumns: false,
+    });
+    expect(preservedSheet.rows).toHaveLength(18);
+    expect(preservedSheet.headers).toEqual(storeWithVariantImage.headers);
+    const preservedSafety = verifySafetyInvariants(
+      storeWithVariantImage,
+      preservedSheet,
+      { stripImageColumns: false }
+    );
+    expect(preservedSafety.safe).toBe(true);
+    expect(
+      preservedSafety.checks.some((c) =>
+        c.label.includes("Image rows locked & preserved")
+      )
+    ).toBe(true);
+  });
+
+  it("exports Shopify-compliant Inventory-Only CSV with only stock-changed SKUs, carried-forward options, custom Location, and raw string SKUs preserved", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    // Give one stock-changed SKU a leading-zero string SKU to prove zero numeric coercion
+    const storeLeadingZero = cloneSheet(storeSheet);
+    const supplierLeadingZero = cloneSheet(supplierSheet);
+    const storeSkuIdx = findExactHeaderIndex(storeLeadingZero.headers, "Variant SKU");
+    // Row index 4 is NW-SDH-FOR-M? Let's locate NW-SDH-FOR-M dynamically (child row with blank Title/Option1 Name/Option2 Name!)
+    const targetStoreRow = storeLeadingZero.rows.findIndex(
+      (r) => r[storeSkuIdx] === "NW-SDH-FOR-M"
+    );
+    const targetSupplierRow = supplierLeadingZero.rows.findIndex(
+      (r) => r[0] === "NW-SDH-FOR-M"
+    );
+    expect(targetStoreRow).toBeGreaterThan(0);
+    expect(targetSupplierRow).toBeGreaterThanOrEqual(0);
+    storeLeadingZero.rows[targetStoreRow][storeSkuIdx] = "00099412";
+    supplierLeadingZero.rows[targetSupplierRow][0] = "00099412";
+
+    const mapping = autoDetectPatcherMapping(storeLeadingZero, supplierLeadingZero);
+    const diff = runPatchDiff(
+      storeLeadingZero,
+      supplierLeadingZero,
+      mapping,
+      DEFAULT_PRICING_RULES
+    );
+
+    // 5 stock changes in the Northwind sample
+    expect(diff.summary.stockChanged).toBe(5);
+
+    const invSheet = buildInventoryOnlySheet(
+      storeLeadingZero,
+      diff,
+      "West Coast 3PL"
+    );
+    expect(invSheet.headers).toEqual([...SHOPIFY_INVENTORY_CSV_HEADERS]);
+    expect(invSheet.rows).toHaveLength(5);
+
+    const invCsv = exportInventoryOnlyCsv(
+      storeLeadingZero,
+      diff,
+      "West Coast 3PL"
+    );
+    const parsed = parseCsvString(invCsv, "inventory.csv");
+    expect(parsed.headers).toEqual([
+      "Handle",
+      "Title",
+      "Option1 Name",
+      "Option1 Value",
+      "Option2 Name",
+      "Option2 Value",
+      "Option3 Name",
+      "Option3 Value",
+      "SKU",
+      "HS Code",
+      "COO",
+      "Location",
+      "Available",
+    ]);
+    expect(parsed.rows).toHaveLength(5);
+
+    // Verify child row carried forward Title, Option1 Name, Option2 Name, and preserved raw leading-zero SKU
+    const leadingZeroRow = parsed.rows.find((r) => r[8] === "00099412");
+    expect(leadingZeroRow).toBeDefined();
+    expect(leadingZeroRow?.[0]).toBe("summit-down-hoodie");
+    expect(leadingZeroRow?.[1]).toBe("Summit 800-Fill Down Hoodie");
+    expect(leadingZeroRow?.[2]).toBe("Color");
+    expect(leadingZeroRow?.[3]).toBe("Forest");
+    expect(leadingZeroRow?.[4]).toBe("Size");
+    expect(leadingZeroRow?.[5]).toBe("M");
+    expect(leadingZeroRow?.[6]).toBe("");
+    expect(leadingZeroRow?.[7]).toBe("");
+    expect(leadingZeroRow?.[8]).toBe("00099412");
+    expect(leadingZeroRow?.[9]).toBe("");
+    expect(leadingZeroRow?.[10]).toBe("");
+    expect(leadingZeroRow?.[11]).toBe("West Coast 3PL");
+    expect(leadingZeroRow?.[12]).toBe("28");
+
+    // Verify blank location falls back to "Shop location"
+    const defaultLocCsv = exportInventoryOnlyCsv(storeLeadingZero, diff, "   ");
+    const defaultParsed = parseCsvString(defaultLocCsv);
+    expect(defaultParsed.rows.every((r) => r[11] === "Shop location")).toBe(true);
   });
 });
 
