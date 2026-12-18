@@ -1528,7 +1528,7 @@ export function buildInventoryOnlySheet(
   }
 
   return {
-    fileName: `inventory-${storeSheet.fileName}`,
+    fileName: "skupatch-inventory.csv",
     headers,
     rows,
     sourceFormat: "csv",

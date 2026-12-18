@@ -153,9 +153,8 @@ function getPresetsServerSnapshot(): SupplierPreset[] {
   return EMPTY_PRESETS;
 }
 
-function buildCsvExportName(prefix: string, originalFileName: string): string {
-  const base = originalFileName.replace(/\.(csv|xlsx|xls)$/i, "");
-  return `${prefix}-${base}.csv`;
+function buildCsvExportName(prefix: string): string {
+  return `skupatch-${prefix}.csv`;
 }
 
 function resolveHeaderForPreset(
@@ -702,7 +701,7 @@ export function PatcherWorkspace({
     const csv = exportSafePatchCsv(storeSheet, diffResult, {
       stripImageColumns,
     });
-    const fileName = buildCsvExportName("patched", storeSheet.fileName);
+    const fileName = buildCsvExportName("patched");
     downloadCsvFile(csv, fileName);
     onNotify(
       stripImageColumns
@@ -717,7 +716,7 @@ export function PatcherWorkspace({
     }
     const location = inventoryLocation.trim() || "Shop location";
     const csv = exportInventoryOnlyCsv(storeSheet, diffResult, location);
-    const fileName = buildCsvExportName("inventory", storeSheet.fileName);
+    const fileName = buildCsvExportName("inventory");
     downloadCsvFile(csv, fileName);
     onNotify(
       `Exported ${diffResult.summary.stockChanged} stock update${diffResult.summary.stockChanged === 1 ? "" : "s"} for "${location}" to ${fileName}`
@@ -727,7 +726,7 @@ export function PatcherWorkspace({
   const handleDownloadNewSkusCsv = () => {
     if (!supplierSheet || !diffResult || diffResult.newSkus.length === 0) return;
     const csv = exportNewSupplierSkusCsv(supplierSheet, diffResult);
-    const fileName = buildCsvExportName("new-skus", supplierSheet.fileName);
+    const fileName = buildCsvExportName("new-skus");
     downloadCsvFile(csv, fileName);
     onNotify(
       `Exported ${diffResult.newSkus.length} new supplier SKU${diffResult.newSkus.length === 1 ? "" : "s"} to ${fileName}`
@@ -749,7 +748,7 @@ export function PatcherWorkspace({
       .map((row) => [...row]);
 
     onOpenNewSkusInBuilder({
-      fileName: buildCsvExportName("new-skus", supplierSheet.fileName),
+      fileName: buildCsvExportName("new-skus"),
       headers: [...supplierSheet.headers],
       rows: newSkuRows,
       sourceFormat: "csv",
@@ -759,7 +758,7 @@ export function PatcherWorkspace({
   const handleDownloadChangeLogCsv = () => {
     if (!storeSheet || !diffResult) return;
     const csv = exportChangeLogCsv(diffResult);
-    const fileName = buildCsvExportName("changelog", storeSheet.fileName);
+    const fileName = buildCsvExportName("changelog");
     downloadCsvFile(csv, fileName);
     onNotify(`Downloaded change log ${fileName}`);
   };

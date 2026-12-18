@@ -16,9 +16,25 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "CatalogPatch — Browser-Local Shopify CSV Safe Patcher, Builder & Validator",
+  title:
+    "SkuPatch — Browser-Local Shopify CSV Patcher, Migration Converter & Validator",
   description:
     "Update Shopify prices and inventory from supplier spreadsheets without breaking row order, variant IDs, or image links. 100% browser-local with zero uploads or OAuth.",
+  openGraph: {
+    title:
+      "SkuPatch — Browser-Local Shopify CSV Patcher, Migration Converter & Validator",
+    description:
+      "Update Shopify prices and inventory from supplier spreadsheets without breaking row order, variant IDs, or image links. 100% browser-local with zero uploads or OAuth.",
+    siteName: "SkuPatch",
+    type: "website",
+  },
+  twitter: {
+    card: "summary_large_image",
+    title:
+      "SkuPatch — Browser-Local Shopify CSV Patcher, Migration Converter & Validator",
+    description:
+      "Update Shopify prices and inventory from supplier spreadsheets without breaking row order, variant IDs, or image links. 100% browser-local with zero uploads or OAuth.",
+  },
 };
 
 export default function RootLayout({

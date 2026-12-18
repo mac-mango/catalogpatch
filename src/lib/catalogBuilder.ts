@@ -484,7 +484,7 @@ export function splitCatalogIntoChunks(
   headers: string[],
   rows: string[][],
   maxVariantsPerChunk = SHOPIFY_DAILY_VARIANT_LIMIT,
-  baseFileName = "shopify-catalog"
+  baseFileName = "skupatch-catalog"
 ): CatalogChunk[] {
   if (rows.length === 0) {
     return [];
@@ -503,7 +503,7 @@ export function splitCatalogIntoChunks(
     baseFileName
       .trim()
       .replace(/\.csv$/i, "")
-      .trim() || "shopify-catalog";
+      .trim() || "skupatch-catalog";
 
   const handleColIdx = findHeaderIndex(headers, "Handle");
   const effectiveHandleIdx = handleColIdx !== -1 ? handleColIdx : 0;

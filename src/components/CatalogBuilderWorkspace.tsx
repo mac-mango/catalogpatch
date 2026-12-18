@@ -126,7 +126,8 @@ function buildExportBaseName(fileName: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return stem || "shopify-catalog";
+  if (!stem) return "skupatch-catalog";
+  return stem.startsWith("skupatch-") ? stem : `skupatch-${stem}`;
 }
 
 function formatRowNumberList(rowIndices: number[]): string {
@@ -384,7 +385,7 @@ export function CatalogBuilderWorkspace({
     pageStartIdx + ROWS_PER_PAGE
   );
 
-  const exportBaseName = sheet ? buildExportBaseName(sheet.fileName) : "shopify-catalog";
+  const exportBaseName = sheet ? buildExportBaseName(sheet.fileName) : "skupatch-catalog";
 
   const handleDownloadSingleCsv = () => {
     if (!result || result.variantRowCount === 0) return;
@@ -953,7 +954,7 @@ export function CatalogBuilderWorkspace({
                     </div>
                     <p className="text-xs text-amber-900 leading-relaxed max-w-3xl">
                       Non-Plus Shopify stores enforce a 1,000-variant CSV import
-                      limit per 24 hours. CatalogPatch automatically partitioned
+                      limit per 24 hours. SkuPatch automatically partitioned
                       your catalog into{" "}
                       <strong className="font-semibold">
                         {result.chunks.length} Handle-safe daily files

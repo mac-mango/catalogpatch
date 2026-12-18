@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { Copy, Mail, ShieldCheck, Sparkles, X } from "lucide-react";
 
-const CONTACT_EMAIL = "parshant90347@gmail.com";
+const CONTACT_EMAIL = "parshant@skupatch.com";
 
 export interface FeedbackModalProps {
   isOpen: boolean;
@@ -113,7 +113,7 @@ export function FeedbackModal({ isOpen, onClose }: FeedbackModalProps) {
         <div className="px-6 py-5 space-y-4">
           <p className="text-sm text-slate-600 leading-relaxed">
             Have a tricky supplier spreadsheet format, multi-warehouse workflow, or
-            want early access to upcoming CatalogPatch Pro features? Reach out
+            want early access to upcoming SkuPatch Pro features? Reach out
             directly anytime.
           </p>
 
@@ -153,7 +153,7 @@ export function FeedbackModal({ isOpen, onClose }: FeedbackModalProps) {
           <div className="flex items-start gap-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200/70 px-3.5 py-3 text-xs text-emerald-900">
             <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" />
             <p className="leading-relaxed">
-              <strong>Privacy guarantee:</strong> CatalogPatch runs 100% locally in
+              <strong>Privacy guarantee:</strong> SkuPatch runs 100% locally in
               your browser. Your store exports and supplier price lists never leave
               your device.
             </p>
@@ -162,7 +162,7 @@ export function FeedbackModal({ isOpen, onClose }: FeedbackModalProps) {
 
         <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-6 py-3.5">
           <a
-            href={`mailto:${CONTACT_EMAIL}?subject=CatalogPatch%20Feedback%20%2F%20Pro%20Access`}
+            href={`mailto:${CONTACT_EMAIL}?subject=SkuPatch%20Feedback%20%2F%20Pro%20Access`}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
           >
             <Mail className="h-3.5 w-3.5" />

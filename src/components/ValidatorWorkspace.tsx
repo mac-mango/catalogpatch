@@ -653,7 +653,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
   const handleDownloadFixedCsv = () => {
     if (!workingSheet || !report) return;
     const csv = serializeToCsv(workingSheet.headers, workingSheet.rows);
-    const targetFileName = `fixed-${workingSheet.fileName}`;
+    const targetFileName = "skupatch-fixed.csv";
     downloadCsvFile(csv, targetFileName);
     onNotify(
       `Downloaded ${targetFileName} (${pluralize(cumulativeFixedCount, "issue", "issues")} fixed, ${pluralize(report.summary.manualCount, "manual warning", "manual warnings")} remaining).`
@@ -1283,7 +1283,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                           combos). Resolve them inline in the table below before
                           downloading{" "}
                           <span className="font-data font-semibold text-slate-900">
-                            fixed-{workingSheet.fileName}
+                            skupatch-fixed.csv
                           </span>
                           .
                         </p>
@@ -1307,7 +1307,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                         <p className="mt-1.5 text-xs text-emerald-800 leading-relaxed">
                           All auto-fixable and manual issues have been resolved!{" "}
                           <span className="font-data font-semibold">
-                            fixed-{workingSheet.fileName}
+                            skupatch-fixed.csv
                           </span>{" "}
                           passes all 9 Shopify pre-flight checks cleanly.
                         </p>
@@ -1337,7 +1337,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        Download fixed-{workingSheet.fileName}
+                        Download skupatch-fixed.csv
                       </button>
                     </div>
                   </div>
@@ -1572,7 +1572,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                     className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-emerald-700 transition-colors cursor-pointer"
                   >
                     <Download className="h-4 w-4" />
-                    Download fixed-{workingSheet.fileName}
+                    Download skupatch-fixed.csv
                   </button>
                 </div>
               </div>

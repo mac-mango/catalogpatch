@@ -1,6 +1,6 @@
-# CatalogPatch
+# SkuPatch
 
-**100% Browser-Local Shopify CSV Safe Patcher, Variant-Safe Catalog Builder & Pre-Flight CSV Validator.**
+**100% Browser-Local Shopify CSV Patcher, Migration Converter & Pre-Flight Validator.**
 
 Live app: https://catalogpatch-jade.vercel.app
 
