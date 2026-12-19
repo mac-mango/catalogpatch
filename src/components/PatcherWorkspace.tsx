@@ -1103,19 +1103,14 @@ export function PatcherWorkspace({
               </div>
 
               {/* Supplier Field Mapping Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="min-w-0">
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <label
-                      htmlFor="patcher-supplier-price-select"
-                      className="text-xs font-semibold text-slate-700"
-                    >
-                      Supplier Price / Cost
-                    </label>
-                    <span className="text-[11px] font-data text-slate-500">
-                      → {diffResult.targetColumns.priceCol || "No price col"}
-                    </span>
-                  </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-start">
+                <div className="flex flex-col min-w-0">
+                  <label
+                    htmlFor="patcher-supplier-price-select"
+                    className="text-xs font-semibold text-slate-700 whitespace-nowrap mb-1.5"
+                  >
+                    Supplier Price / Cost
+                  </label>
                   <select
                     id="patcher-supplier-price-select"
                     value={mapping.supplierPriceCol}
@@ -1135,22 +1130,18 @@ export function PatcherWorkspace({
                       </option>
                     ))}
                   </select>
+                  <span className="mt-1 text-[11px] font-data text-slate-500">
+                    → {diffResult.targetColumns.priceCol || "No price col"}
+                  </span>
                 </div>
 
-                <div className="min-w-0">
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <label
-                      htmlFor="patcher-supplier-compare-select"
-                      className="text-xs font-semibold text-slate-700"
-                    >
-                      Supplier Compare-at Price
-                    </label>
-                    <span className="text-[11px] font-data text-slate-500">
-                      {rules.autoCompareAt
-                        ? "Auto rule active"
-                        : `→ ${diffResult.targetColumns.compareAtCol || "N/A"}`}
-                    </span>
-                  </div>
+                <div className="flex flex-col min-w-0">
+                  <label
+                    htmlFor="patcher-supplier-compare-select"
+                    className="text-xs font-semibold text-slate-700 whitespace-nowrap mb-1.5"
+                  >
+                    Supplier Compare-at Price
+                  </label>
                   <select
                     id="patcher-supplier-compare-select"
                     value={mapping.supplierCompareAtCol}
@@ -1175,20 +1166,20 @@ export function PatcherWorkspace({
                       </option>
                     ))}
                   </select>
+                  <span className="mt-1 text-[11px] font-data text-slate-500">
+                    {rules.autoCompareAt
+                      ? "Auto rule active"
+                      : `→ ${diffResult.targetColumns.compareAtCol || "N/A"}`}
+                  </span>
                 </div>
 
-                <div className="min-w-0">
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <label
-                      htmlFor="patcher-supplier-qty-select"
-                      className="text-xs font-semibold text-slate-700"
-                    >
-                      Supplier Inventory Qty
-                    </label>
-                    <span className="text-[11px] font-data text-slate-500">
-                      → {diffResult.targetColumns.qtyCol || "No qty col"}
-                    </span>
-                  </div>
+                <div className="flex flex-col min-w-0">
+                  <label
+                    htmlFor="patcher-supplier-qty-select"
+                    className="text-xs font-semibold text-slate-700 whitespace-nowrap mb-1.5"
+                  >
+                    Supplier Inventory Qty
+                  </label>
                   <select
                     id="patcher-supplier-qty-select"
                     value={mapping.supplierQtyCol}
@@ -1208,20 +1199,18 @@ export function PatcherWorkspace({
                       </option>
                     ))}
                   </select>
+                  <span className="mt-1 text-[11px] font-data text-slate-500">
+                    → {diffResult.targetColumns.qtyCol || "No qty col"}
+                  </span>
                 </div>
 
-                <div className="min-w-0">
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <label
-                      htmlFor="patcher-supplier-cost-select"
-                      className="text-xs font-semibold text-slate-700"
-                    >
-                      Supplier Cost per item
-                    </label>
-                    <span className="text-[11px] font-data text-slate-500">
-                      → {diffResult.targetColumns.costCol || "No cost col"}
-                    </span>
-                  </div>
+                <div className="flex flex-col min-w-0">
+                  <label
+                    htmlFor="patcher-supplier-cost-select"
+                    className="text-xs font-semibold text-slate-700 whitespace-nowrap mb-1.5"
+                  >
+                    Supplier Cost per item
+                  </label>
                   <select
                     id="patcher-supplier-cost-select"
                     value={mapping.supplierCostCol}
@@ -1241,8 +1230,37 @@ export function PatcherWorkspace({
                       </option>
                     ))}
                   </select>
+                  <span className="mt-1 text-[11px] font-data text-slate-500">
+                    → {diffResult.targetColumns.costCol || "No cost col"}
+                  </span>
                 </div>
               </div>
+
+              {diffResult.summary.duplicateSupplierSkus.length > 0 ? (
+                <div
+                  id="patcher-duplicate-skus-notice"
+                  role="note"
+                  className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+                  <p className="leading-relaxed">
+                    <span className="font-semibold">
+                      Duplicate SKUs in Supplier Sheet (
+                      {diffResult.summary.duplicateSupplierSkus.length}):
+                    </span>{" "}
+                    <span className="font-data">
+                      {diffResult.summary.duplicateSupplierSkus
+                        .slice(0, 5)
+                        .join(", ")}
+                      {diffResult.summary.duplicateSupplierSkus.length > 5
+                        ? ` (+${diffResult.summary.duplicateSupplierSkus.length - 5} more)`
+                        : ""}
+                    </span>
+                    . Using the first occurrence of each SKU to prevent silent
+                    overwrites.
+                  </p>
+                </div>
+              ) : null}
             </div>
           </section>
 
@@ -1468,8 +1486,8 @@ export function PatcherWorkspace({
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900">
                           <span className="font-medium">
                             Live formula preview
-                            {mapping.supplierPriceCol
-                              ? ` (using "${mapping.supplierPriceCol}")`
+                            {mapping.supplierCostCol || mapping.supplierPriceCol
+                              ? ` (using "${mapping.supplierCostCol || mapping.supplierPriceCol}")`
                               : ""}
                             :
                           </span>

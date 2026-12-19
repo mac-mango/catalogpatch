@@ -48,6 +48,7 @@ import {
 import {
   applyValidatorFixes,
   auditShopifyCsv,
+  exportInventoryCsvFromValidatedSheet,
   type ValidationIssueCode,
   type ValidatorCellEdit,
 } from "../validator";
@@ -951,7 +952,7 @@ describe("Mode 2: Variant-Safe New Catalog Builder Invariants", () => {
     const parsedCatalog = parseCsvString(result.csv, "built-catalog.csv");
     const validation = auditShopifyCsv(parsedCatalog);
     expect(validation.summary.readyForShopify).toBe(true);
-    expect(validation.summary.passedCategories).toBe(9);
+    expect(validation.summary.passedCategories).toBe(10);
   });
 
   it("detects duplicate (Color, Size) option combinations within a Handle and clears them via optionOverrides", () => {
@@ -1158,7 +1159,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const report = auditShopifyCsv(brokenSheet);
 
     expect(report.summary.totalRows).toBe(8);
-    expect(report.summary.totalCategories).toBe(9);
+    expect(report.summary.totalCategories).toBe(10);
     expect(report.summary.readyForShopify).toBe(false);
 
     const detectedCodes = new Set(report.issues.map((issue) => issue.code));
@@ -1193,7 +1194,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     expect(issuesOf("BLANK_INVENTORY_QTY")).toHaveLength(0);
     expect(issuesOf("HEADER_ISSUE")).toHaveLength(0);
     expect(issuesOf("MALFORMED_IMAGE_URL")).toHaveLength(0);
-    expect(report.summary.passedCategories).toBe(3);
+    expect(report.summary.passedCategories).toBe(4);
   });
 
   it("auto-fixes the 4 fixable categories (with parent row Title first on regrouping) and reaches 9/9 readyForShopify after inline cellEdits for the 2 manual issues", () => {
@@ -1270,7 +1271,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const finalResult = applyValidatorFixes(fixedSheet, { cellEdits: step2Edits });
 
     expect(finalResult.afterReport.summary.readyForShopify).toBe(true);
-    expect(finalResult.afterReport.summary.passedCategories).toBe(9);
+    expect(finalResult.afterReport.summary.passedCategories).toBe(10);
     expect(finalResult.afterReport.summary.totalIssues).toBe(0);
     expect(finalResult.afterReport.summary.errorCount).toBe(0);
     expect(finalResult.remainingManualCount).toBe(0);
@@ -1279,7 +1280,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const reparsedClean = parseCsvString(finalResult.fixedCsv, "clean-shopify.csv");
     const roundTripAudit = auditShopifyCsv(reparsedClean);
     expect(roundTripAudit.summary.readyForShopify).toBe(true);
-    expect(roundTripAudit.summary.passedCategories).toBe(9);
+    expect(roundTripAudit.summary.passedCategories).toBe(10);
 
     // Step 2b: Also verify single-pass applyValidatorFixes(brokenSheet, { cellEdits }) works before regrouping
     const beforeBarcode = autoFixResult.beforeReport.issues.find(
@@ -1303,7 +1304,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
       ],
     });
     expect(oneShotResult.afterReport.summary.readyForShopify).toBe(true);
-    expect(oneShotResult.afterReport.summary.passedCategories).toBe(9);
+    expect(oneShotResult.afterReport.summary.passedCategories).toBe(10);
   });
 
   it("places parent row with Title first even when a child variant row appeared earlier in a non-contiguous Handle", () => {
@@ -1318,7 +1319,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const result = applyValidatorFixes(sheet);
 
     expect(result.afterReport.summary.readyForShopify).toBe(true);
-    expect(result.afterReport.summary.passedCategories).toBe(9);
+    expect(result.afterReport.summary.passedCategories).toBe(10);
     // Parent row with non-empty Title must come before child row SJ-L
     expect(result.fixedSheet.rows[0][0]).toBe("split-jacket");
     expect(result.fixedSheet.rows[0][1]).toBe("Split Jacket");
@@ -1352,7 +1353,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     expect(fixed.fixedSheet.rows[1][qtyIdx]).toBe(" ");
     expect(fixed.fixedSheet.rows[2][qtyIdx]).toBe("12");
     expect(fixed.afterReport.summary.readyForShopify).toBe(true);
-    expect(fixed.afterReport.summary.passedCategories).toBe(9);
+    expect(fixed.afterReport.summary.passedCategories).toBe(10);
   });
 
   it("checks HEADER_ISSUE for trailing whitespace, legacy Compare-at header, unknown header, and missing required Handle/Title", () => {
@@ -1480,7 +1481,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
       ],
     });
     expect(fullyClean.afterReport.summary.readyForShopify).toBe(true);
-    expect(fullyClean.afterReport.summary.passedCategories).toBe(9);
+    expect(fullyClean.afterReport.summary.passedCategories).toBe(10);
   });
 
   it("supports selective auto-fix categories and custom defaultInventoryPolicy ('continue')", () => {
@@ -1511,5 +1512,164 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     expect(
       policyOnly.afterReport.issues.filter((i) => i.code === "NON_CONTIGUOUS_HANDLES")
     ).toHaveLength(1);
+  });
+});
+
+describe("Messy Real-World CSV QA Regression Suite (Modes 1, 2 & 3)", () => {
+  const MESSY_STORE_CSV = [
+    "Handle,Title,Body (HTML),Vendor,Product Category,Type,Tags,Published,Option1 Name,Option1 Value,Option2 Name,Option2 Value,Option3 Name,Option3 Value,Variant SKU,Variant Grams,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy,Variant Fulfillment Service,Variant Price,Variant Compare At Price,Variant Requires Shipping,Variant Taxable,Variant Barcode,Image Src,Image Position,Image Alt Text,Variant Image,Cost per item,Status",
+    'alpine-parka,Alpine Parka,"<p>Waterproof ""Pro"" shell.\nBuilt for winter storms.</p>",Northwind,Apparel > Outerwear,Jackets,"winter, parka",TRUE,Color,Black,Size,M,,,SKU-001,500,shopify,12,DENY,manual,$199.00,$249.00,TRUE,TRUE,8012345678901,https://cdn.example.com/parka-blk.jpg,1,Black Parka,https://cdn.example.com/parka-blk-m.jpg,85.00,Active',
+    "alpine-parka,,,,,,,,,Black,,L,,,SKU-002,520,shopify,-3,deny,manual,199.00,249.00,TRUE,TRUE,8.01235E+12,,,,https://cdn.example.com/parka-blk-l.jpg,85.00,",
+    'merino-beanie,Merino Knit Beanie,"<p>100% Merino wool.</p>",Northwind,Apparel > Hats,Accessories,"wool, hat",TRUE,Color,Navy,Size,OS,,,SKU-003,120,shopify,Out of Stock,backorder,manual,"29,95",39.95,TRUE,TRUE,8012345678903,https://cdn.example.com/beanie.jpg,1,Navy Beanie,,12.00,published',
+    "alpine-parka,,,,,,,,,,,,,,,,,,,,,,,,,https://cdn.example.com/parka-detail.jpg,2,Hood detail,,,",
+    "alpine-parka,,,,,,,,,Olive,,M,,,SKU-004,500,shopify,,deny,manual,199.00 USD,249.00,TRUE,TRUE,8012345678904,,,,,85.00,",
+    'trail-gloves,Trail Thermal Gloves,"<p>Windproof fleece.</p>",Northwind,Apparel > Gloves,Accessories,"gloves",TRUE,Color,Charcoal,Size,S,,,SKU-005,150,shopify,8,deny,manual,45.00,55.00,TRUE,TRUE,8012345678905,https://cdn.example.com/gloves.jpg,1,Gloves,,19.00,bogus_status',
+    "trail-gloves,,,,,,,,,Charcoal,,M,,,SKU-006,160,shopify,20,deny,manual,45.00,55.00,TRUE,TRUE,8012345678906,,,,,19.00,",
+  ].join("\r\n");
+
+  const MESSY_SUPPLIER_CSV = [
+    "SKU,Product Name,New Price,Compare At Price,Cost,Stock Qty",
+    "SKU-001,Alpine Parka Black M,$219.00,$269.00,92.00,15",
+    "SKU-001,Alpine Parka Black M (Duplicate),$229.00,$269.00,95.00,18",
+    'SKU-002,Alpine Parka Black L,"215,50",269.00,92.00,-5',
+    "SKU-003,Merino Knit Beanie,,42.00,14.00,Out of Stock",
+    "SKU-004,Alpine Parka Olive M,-15.00,269.00,92.00,N/A",
+    "SKU-005,Trail Thermal Gloves S,52.00 USD,65.00,22.00,",
+    "SKU-006,Trail Thermal Gloves M,39.95,55.00,19.00,0",
+    "SKU-999,Brand New Storm Mittens,$64.00,$79.00,28.00,40",
+    "SKU-999,Brand New Storm Mittens Dup,$64.00,$79.00,28.00,40",
+  ].join("\r\n");
+
+  it("Mode 1: prioritizes New Price / Price over Cost, uses Cost in markup mode, guards negative/blank/text cells, tracks duplicate SKUs, and preserves multi-line HTML", () => {
+    const store = parseCsvString(MESSY_STORE_CSV, "messy-store.csv");
+    const supplier = parseCsvString(MESSY_SUPPLIER_CSV, "messy-supplier.csv");
+
+    // Confirmed Bug 1: New Price must beat Cost!
+    const mapping = autoDetectPatcherMapping(store, supplier);
+    expect(mapping.supplierPriceCol).toBe("New Price");
+    expect(mapping.supplierCompareAtCol).toBe("Compare At Price");
+    expect(mapping.supplierQtyCol).toBe("Stock Qty");
+    expect(mapping.supplierCostCol).toBe("Cost");
+
+    const diff = runPatchDiff(store, supplier, mapping, DEFAULT_PRICING_RULES);
+
+    // Duplicate SKUs detected & newSkus deduplicated
+    expect(diff.summary.duplicateSupplierSkus).toEqual(["SKU-001", "SKU-999"]);
+    expect(diff.newSkus).toHaveLength(1);
+    expect(diff.newSkus[0].sku).toBe("SKU-999");
+
+    // SKU-001: $219.00 parsed cleanly, first occurrence wins (not $229.00)
+    const sku1 = diff.rows.find((r) => r.sku === "SKU-001");
+    expect(sku1?.newPrice).toBe("219.00");
+    expect(sku1?.newQty).toBe("15");
+
+    // SKU-002: "215,50" -> 215.50, negative stock -5 clamped to 0
+    const sku2 = diff.rows.find((r) => r.sku === "SKU-002");
+    expect(sku2?.newPrice).toBe("215.50");
+    expect(sku2?.newQty).toBe("0");
+
+    // SKU-003: blank supplier price MUST NOT wipe existing price; text stock "Out of Stock" MUST NOT wipe qty
+    const sku3 = diff.rows.find((r) => r.sku === "SKU-003");
+    expect(sku3?.newPrice).toBe("29,95");
+    expect(sku3?.priceChanged).toBe(false);
+    expect(sku3?.newQty).toBe("Out of Stock");
+    expect(sku3?.stockChanged).toBe(false);
+
+    // SKU-004: negative price -15.00 MUST NOT overwrite store price to 0.00!
+    const sku4 = diff.rows.find((r) => r.sku === "SKU-004");
+    expect(sku4?.newPrice).toBe("199.00 USD");
+    expect(sku4?.priceChanged).toBe(false);
+    expect(sku4?.cleanedNotes.some((n) => n.includes("negative"))).toBe(true);
+
+    // SKU-005: trailing "52.00 USD" parsed cleanly; blank stock keeps existing "8"
+    const sku5 = diff.rows.find((r) => r.sku === "SKU-005");
+    expect(sku5?.newPrice).toBe("52.00");
+    expect(sku5?.newQty).toBe("8");
+    expect(sku5?.stockChanged).toBe(false);
+
+    // Markup mode uses mapped Cost column (92.00 * 2.2 = 202.40) automatically without manually remapping Price
+    const markupDiff = runPatchDiff(store, supplier, mapping, {
+      ...DEFAULT_PRICING_RULES,
+      mode: "markup",
+      markupType: "multiplier",
+      multiplier: 2.2,
+    });
+    expect(markupDiff.rows.find((r) => r.sku === "SKU-001")?.newPrice).toBe("202.40");
+
+    // Multi-line HTML survives RFC 4180 export & round-trip byte-for-byte identical (even with stripImageColumns: true)
+    const exported = exportSafePatchCsv(store, diff, { stripImageColumns: true });
+    const reparsed = parseCsvString(exported, "skupatch-patched.csv");
+    expect(reparsed.rows).toHaveLength(6); // 7 rows - 1 image-only row
+    expect(reparsed.headers).not.toContain("Variant Image");
+    expect(reparsed.headers).not.toContain("Image Src");
+    const bodyIdx = findExactHeaderIndex(reparsed.headers, "Body (HTML)");
+    expect(reparsed.rows[0][bodyIdx]).toBe('<p>Waterproof "Pro" shell.\nBuilt for winter storms.</p>');
+  });
+
+  it("Mode 2: auto-maps Compare At & Stock Qty from Mode 1 new-SKUs handoff and sanitizes messy negative/text cells", () => {
+    const { storeSheet, supplierSheet } = getSampleMode1Sheets();
+    const m1Mapping = autoDetectPatcherMapping(storeSheet, supplierSheet);
+    const m1Diff = runPatchDiff(storeSheet, supplierSheet, m1Mapping, DEFAULT_PRICING_RULES);
+    const newSkusCsv = exportNewSupplierSkusCsv(supplierSheet, m1Diff);
+    const newSkusSheet = parseCsvString(newSkusCsv, "skupatch-new-skus.csv");
+
+    const m2Mapping = autoDetectBuilderMapping(newSkusSheet);
+    expect(m2Mapping.columns["Variant Compare At Price"]).toBe("Compare At");
+    expect(m2Mapping.columns["Variant Inventory Qty"]).toBe("Stock Qty");
+    const built = buildShopifyCatalog(newSkusSheet, m2Mapping);
+    expect(built.rowMeta.map((r) => r.qty)).toEqual(["20", "35"]);
+
+    // Messy supplier sheet sanitization
+    const messySupplier = parseCsvString(MESSY_SUPPLIER_CSV, "messy-supplier.csv");
+    const messyMap = autoDetectBuilderMapping(messySupplier);
+    expect(messyMap.columns["Variant Price"]).toBe("New Price");
+    expect(messyMap.columns["Variant Inventory Qty"]).toBe("Stock Qty");
+    const messyBuilt = buildShopifyCatalog(messySupplier, messyMap);
+    // Negative price (-15.00 on SKU-004) sanitized to "", text stock ("Out of Stock" / "N/A") sanitized to "0", "52.00 USD" -> "52.00"
+    expect(messyBuilt.rowMeta.find((r) => r.sku === "SKU-004")?.price).toBe("");
+    expect(messyBuilt.rowMeta.find((r) => r.sku === "SKU-003")?.qty).toBe("0");
+    expect(messyBuilt.rowMeta.find((r) => r.sku === "SKU-005")?.price).toBe("52.00");
+  });
+
+  it("Mode 3: catches currency symbols, uppercase policy, negative/text qty, and invalid Status values and exports clean 13-col Inventory CSV", () => {
+    const messyStore = parseCsvString(MESSY_STORE_CSV, "messy-store.csv");
+    const report = auditShopifyCsv(messyStore);
+
+    const codes = new Set(report.issues.map((i) => i.code));
+    expect(codes.has("NON_CONTIGUOUS_HANDLES")).toBe(true);
+    expect(codes.has("SCIENTIFIC_NOTATION_BARCODE")).toBe(true);
+    expect(codes.has("EUROPEAN_DECIMAL_COMMA")).toBe(true); // $199.00, $249.00, 29,95, 199.00 USD
+    expect(codes.has("INVALID_INVENTORY_POLICY")).toBe(true); // DENY + backorder
+    expect(codes.has("BLANK_INVENTORY_QTY")).toBe(true); // -3, Out of Stock, blank
+    expect(codes.has("INVALID_STATUS")).toBe(true); // Active, published, bogus_status
+
+    // Auto-fix all fixable issues
+    const fixed = applyValidatorFixes(messyStore);
+    const priceIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Price");
+    const policyIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Inventory Policy");
+    const statusIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Status");
+    const qtyIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Inventory Qty");
+    const skuIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant SKU");
+
+    const findRow = (sku: string) => fixed.fixedSheet.rows.find((r) => r[skuIdx] === sku)!;
+    expect(findRow("SKU-001")[priceIdx]).toBe("199.00");
+    expect(findRow("SKU-001")[policyIdx]).toBe("deny");
+    expect(findRow("SKU-001")[statusIdx]).toBe("active");
+    expect(findRow("SKU-002")[qtyIdx]).toBe("0"); // -3 clamped to 0
+    expect(findRow("SKU-003")[priceIdx]).toBe("29.95");
+    expect(findRow("SKU-003")[policyIdx]).toBe("deny");
+    expect(findRow("SKU-003")[statusIdx]).toBe("active"); // published -> active
+    expect(findRow("SKU-004")[priceIdx]).toBe("199.00"); // 199.00 USD -> 199.00
+    expect(findRow("SKU-004")[qtyIdx]).toBe("0"); // blank -> 0
+
+    // Remaining manual errors: scientific barcode (SKU-002), text qty "Out of Stock" (SKU-003), bogus_status (SKU-005)
+    expect(fixed.afterReport.summary.manualCount).toBe(3);
+
+    // Export Inventory CSV from validated sheet (only valid integer qty rows included, raw SKUs preserved)
+    const inv = exportInventoryCsvFromValidatedSheet(fixed.fixedSheet, "East 3PL");
+    expect(inv.rowCount).toBe(5); // 6 variants minus SKU-003 whose qty is still "Out of Stock"
+    const invParsed = parseCsvString(inv.csv);
+    expect(invParsed.headers).toEqual([...SHOPIFY_INVENTORY_CSV_HEADERS]);
+    expect(invParsed.rows.every((r) => r[11] === "East 3PL")).toBe(true);
   });
 });

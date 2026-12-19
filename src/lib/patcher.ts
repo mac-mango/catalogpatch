@@ -119,6 +119,7 @@ export interface PatchDiffSummary {
   unmatchedStoreSkus: number;
   totalChangedRows: number;
   cleanedValuesCount: number;
+  duplicateSupplierSkus: string[];
 }
 
 export interface PatchDiffResult {
@@ -300,25 +301,67 @@ export function autoDetectPatcherMapping(
   const usedSupplierCols = new Set<string>();
   if (supplierMatchCol) usedSupplierCols.add(supplierMatchCol);
 
-  const supplierPriceCol = findMatchingHeader(
+  const priceExcludeForSubstring = (header: string): boolean =>
+    /compare|was\s+price|old\s+price|prev|original\s+price|cost|cogs/i.test(
+      header
+    );
+
+  // Pass 1: Explicit Price / Retail / MSRP headers (exact aliases, then substring excluding compare-at & cost)
+  let supplierPriceCol = findMatchingHeader(
     supplierHeaders,
     [
+      "New Price",
+      "Updated Price",
       "Unit Price",
       "Variant Price",
       "Price",
-      "MSRP",
-      "Wholesale Price",
       "Retail Price",
       "Selling Price",
-      "List Price",
       "Sale Price",
-      "Wholesale Cost",
-      "Cost",
-      "Unit Cost",
+      "MSRP",
+      "List Price",
+      "MAP Price",
+      "MAP",
+      "Wholesale Price",
+      "Dealer Price",
     ],
-    usedSupplierCols,
-    ["unit price", "price", "msrp"]
+    usedSupplierCols
   );
+
+  if (!supplierPriceCol) {
+    const priceKeywords = [
+      "new price",
+      "unit price",
+      "retail price",
+      "selling price",
+      "sale price",
+      "price",
+      "msrp",
+      "retail",
+    ];
+    for (const kw of priceKeywords) {
+      const found = supplierHeaders.find(
+        (h) =>
+          !usedSupplierCols.has(h) &&
+          !priceExcludeForSubstring(h) &&
+          h.trim().toLowerCase().includes(kw)
+      );
+      if (found) {
+        supplierPriceCol = found;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: Fall back to Cost columns ONLY when no Price/Retail/MSRP column exists
+  if (!supplierPriceCol) {
+    supplierPriceCol = findMatchingHeader(
+      supplierHeaders,
+      ["Wholesale Cost", "Unit Cost", "Cost", "Cost per item"],
+      usedSupplierCols,
+      ["cost"]
+    );
+  }
   if (supplierPriceCol) usedSupplierCols.add(supplierPriceCol);
 
   const supplierCompareAtCol = findMatchingHeader(
@@ -567,11 +610,13 @@ export function runPatchDiff(
     }
   }
 
-  // Index supplier rows by normalized match key
+  // Index supplier rows by normalized match key (first row wins; track duplicates)
   const supplierByKey = new Map<
     string,
     { supplierRowIndex: number; row: string[]; rawSku: string }
   >();
+  const duplicateSupplierKeySet = new Set<string>();
+  const duplicateSupplierSkus: string[] = [];
 
   for (let i = 0; i < supplierSheet.rows.length; i++) {
     const supRow = supplierSheet.rows[i];
@@ -581,6 +626,9 @@ export function runPatchDiff(
     if (key.trim() === "") continue;
     if (!supplierByKey.has(key)) {
       supplierByKey.set(key, { supplierRowIndex: i, row: supRow, rawSku });
+    } else if (!duplicateSupplierKeySet.has(key)) {
+      duplicateSupplierKeySet.add(key);
+      duplicateSupplierSkus.push(replaceSmartQuotes(rawSku).value.trim());
     }
   }
 
@@ -616,7 +664,10 @@ export function runPatchDiff(
     const oldQty = qtyIdx >= 0 ? (row[qtyIdx] ?? "") : "";
     const oldCost = costIdx >= 0 ? (row[costIdx] ?? "") : "";
 
-    if (isImageOnlyStoreRow(rawStoreKey, opt1Val, opt2Val, opt3Val, oldPrice)) {
+    if (
+      rowTitle === "" &&
+      isImageOnlyStoreRow(rawStoreKey, opt1Val, opt2Val, opt3Val, oldPrice)
+    ) {
       imageOnlyRows++;
       continue;
     }
@@ -638,6 +689,10 @@ export function runPatchDiff(
       matchedCount++;
       const supRow = supMatch.row;
 
+      if (duplicateSupplierKeySet.has(matchKey)) {
+        cleanedNotes.push("Duplicate SKU in supplier sheet — used first row");
+      }
+
       if (hasSmartQuotes(supMatch.rawSku)) {
         cleanedNotes.push(
           `Supplier SKU smart quotes normalized (${supMatch.rawSku.trim()})`
@@ -653,19 +708,37 @@ export function runPatchDiff(
         }
       }
 
-      if (supPriceIdx >= 0) {
-        const rawSupPrice = supRow[supPriceIdx] ?? "";
+      // In markup mode, prefer the mapped Cost column when available & non-empty; otherwise use Price/Cost column
+      const preferCostForMarkup =
+        rules.mode === "markup" &&
+        supCostIdx >= 0 &&
+        (supRow[supCostIdx] ?? "").trim() !== "";
+      const activePriceSourceIdx = preferCostForMarkup
+        ? supCostIdx
+        : supPriceIdx;
+      const activePriceLabel = preferCostForMarkup ? "Wholesale Cost" : "Price";
+
+      if (activePriceSourceIdx >= 0) {
+        const rawSupPrice = supRow[activePriceSourceIdx] ?? "";
         if (rawSupPrice.trim() !== "") {
           const parsedPrice = parseFlexibleNumber(rawSupPrice);
-          if (parsedPrice.value !== null) {
+          if (parsedPrice.value !== null && parsedPrice.value >= 0) {
             const patchedPriceVal = computePatchedPrice(parsedPrice.value, rules);
             computedPrice = formatPrice(patchedPriceVal);
             collectNumericCleaningNotes(
-              "Price",
+              activePriceLabel,
               rawSupPrice,
               formatPrice(parsedPrice.value),
               parsedPrice,
               cleanedNotes
+            );
+          } else if (parsedPrice.value !== null && parsedPrice.value < 0) {
+            cleanedNotes.push(
+              `Ignored invalid negative ${activePriceLabel.toLowerCase()} (${rawSupPrice.trim()}) — kept existing`
+            );
+          } else {
+            cleanedNotes.push(
+              `Ignored non-numeric ${activePriceLabel.toLowerCase()} (${rawSupPrice.trim()}) — kept existing`
             );
           }
         }
@@ -677,12 +750,22 @@ export function runPatchDiff(
           const parsedQty = parseFlexibleNumber(rawSupQty);
           if (parsedQty.value !== null) {
             computedQty = formatQuantity(parsedQty.value);
-            collectNumericCleaningNotes(
-              "Qty",
-              rawSupQty,
-              computedQty,
-              parsedQty,
-              cleanedNotes
+            if (parsedQty.value < 0) {
+              cleanedNotes.push(
+                `Qty negative value clamped (${rawSupQty.trim()} -> 0)`
+              );
+            } else {
+              collectNumericCleaningNotes(
+                "Qty",
+                rawSupQty,
+                computedQty,
+                parsedQty,
+                cleanedNotes
+              );
+            }
+          } else {
+            cleanedNotes.push(
+              `Ignored non-numeric Qty (${rawSupQty.trim()}) — kept existing`
             );
           }
         }
@@ -697,13 +780,15 @@ export function runPatchDiff(
             newCost = areNumericStringsDifferent(oldCost, formattedCost)
               ? formattedCost
               : oldCost;
-            collectNumericCleaningNotes(
-              "Cost",
-              rawSupCost,
-              formattedCost,
-              parsedCost,
-              cleanedNotes
-            );
+            if (!preferCostForMarkup) {
+              collectNumericCleaningNotes(
+                "Cost",
+                rawSupCost,
+                formattedCost,
+                parsedCost,
+                cleanedNotes
+              );
+            }
           }
         }
       }
@@ -738,33 +823,30 @@ export function runPatchDiff(
       }
     }
 
-    // Apply manual inline overrides (respecting empty-match-key immutability)
+    // Apply manual inline overrides (respecting empty-match-key immutability & numeric validity)
     const override = hasStoreKey ? overrides?.[rowIndex] : undefined;
-    const hasPriceOverride = Boolean(
-      override?.newPrice !== undefined && override.newPrice.trim() !== ""
-    );
-    const hasQtyOverride = Boolean(
-      override?.newQty !== undefined && override.newQty.trim() !== ""
-    );
-    const hasManualOverride = hasPriceOverride || hasQtyOverride;
+    let hasPriceOverride = false;
+    let hasQtyOverride = false;
 
     let newPrice = computedPrice;
-    if (hasPriceOverride && override?.newPrice !== undefined) {
+    if (override?.newPrice !== undefined && override.newPrice.trim() !== "") {
       const parsedOverridePrice = parseFlexibleNumber(override.newPrice);
-      newPrice =
-        parsedOverridePrice.value !== null
-          ? formatPrice(parsedOverridePrice.value)
-          : override.newPrice.trim();
+      if (parsedOverridePrice.value !== null && parsedOverridePrice.value >= 0) {
+        newPrice = formatPrice(parsedOverridePrice.value);
+        hasPriceOverride = true;
+      }
     }
 
     let newQty = computedQty;
-    if (hasQtyOverride && override?.newQty !== undefined) {
+    if (override?.newQty !== undefined && override.newQty.trim() !== "") {
       const parsedOverrideQty = parseFlexibleNumber(override.newQty);
-      newQty =
-        parsedOverrideQty.value !== null
-          ? formatQuantity(parsedOverrideQty.value)
-          : override.newQty.trim();
+      if (parsedOverrideQty.value !== null && parsedOverrideQty.value >= 0) {
+        newQty = formatQuantity(parsedOverrideQty.value);
+        hasQtyOverride = true;
+      }
     }
+
+    const hasManualOverride = hasPriceOverride || hasQtyOverride;
 
     // Evaluate price delta
     const oldPriceNum = parseFlexibleNumber(oldPrice).value;
@@ -894,16 +976,24 @@ export function runPatchDiff(
     });
   }
 
-  // Collect new supplier SKUs not present in storeSheet
+  // Collect unique new supplier SKUs not present in storeSheet
   const newSkus: NewSupplierSkuRow[] = [];
+  const seenNewSkuKeys = new Set<string>();
   for (let supplierRowIndex = 0; supplierRowIndex < supplierSheet.rows.length; supplierRowIndex++) {
     const supRow = supplierSheet.rows[supplierRowIndex];
     const rawSku = supMatchIdx >= 0 ? (supRow[supMatchIdx] ?? "") : "";
     if (rawSku.trim() === "") continue;
     const key = normalizeMatchKey(rawSku, mapping.normalizeMatchKey);
-    if (key.trim() === "" || storeMatchKeys.has(key)) continue;
+    if (key.trim() === "" || storeMatchKeys.has(key) || seenNewSkuKeys.has(key)) {
+      continue;
+    }
+    seenNewSkuKeys.add(key);
 
     const cleanedNotes: string[] = [];
+    if (duplicateSupplierKeySet.has(key)) {
+      cleanedNotes.push("Duplicate SKU in supplier sheet — used first row");
+    }
+
     const cleanedSkuRes = replaceSmartQuotes(rawSku);
     if (cleanedSkuRes.changed) {
       cleanedNotes.push(`SKU smart quotes normalized (${rawSku.trim()})`);
@@ -916,14 +1006,18 @@ export function runPatchDiff(
     }
 
     const rawPrice = supPriceIdx >= 0 ? (supRow[supPriceIdx] ?? "") : "";
+    const rawCost = supCostIdx >= 0 ? (supRow[supCostIdx] ?? "") : "";
+    const preferCostForNew = rules.mode === "markup" && rawCost.trim() !== "";
+    const activeNewRawPrice = preferCostForNew ? rawCost : rawPrice;
+
     let computedPrice = "";
-    if (rawPrice.trim() !== "") {
-      const parsedPrice = parseFlexibleNumber(rawPrice);
-      if (parsedPrice.value !== null) {
+    if (activeNewRawPrice.trim() !== "") {
+      const parsedPrice = parseFlexibleNumber(activeNewRawPrice);
+      if (parsedPrice.value !== null && parsedPrice.value >= 0) {
         computedPrice = formatPrice(computePatchedPrice(parsedPrice.value, rules));
         collectNumericCleaningNotes(
-          "Price",
-          rawPrice,
+          preferCostForNew ? "Wholesale Cost" : "Price",
+          activeNewRawPrice,
           formatPrice(parsedPrice.value),
           parsedPrice,
           cleanedNotes
@@ -945,10 +1039,9 @@ export function runPatchDiff(
       }
     }
 
-    const rawCost = supCostIdx >= 0 ? (supRow[supCostIdx] ?? "") : "";
-    if (rawCost.trim() !== "") {
+    if (rawCost.trim() !== "" && !preferCostForNew) {
       const parsedCost = parseFlexibleNumber(rawCost);
-      if (parsedCost.value !== null) {
+      if (parsedCost.value !== null && parsedCost.value >= 0) {
         collectNumericCleaningNotes(
           "Cost",
           rawCost,
@@ -990,6 +1083,7 @@ export function runPatchDiff(
       unmatchedStoreSkus,
       totalChangedRows,
       cleanedValuesCount,
+      duplicateSupplierSkus,
     },
     mapping: { ...mapping },
     rules: { ...rules },
@@ -1005,6 +1099,7 @@ function isStoreRowImageOnly(
   const matchIdx = storeMatchCol
     ? resolveHeaderIndex(headers, storeMatchCol)
     : -1;
+  const titleIdx = findHeaderIndex(headers, "Title");
   const skuIdx = findHeaderIndex(headers, "Variant SKU");
   const barcodeIdx = findHeaderIndex(headers, "Variant Barcode");
   const opt1Idx = findHeaderIndex(headers, "Option1 Value");
@@ -1013,6 +1108,7 @@ function isStoreRowImageOnly(
   const priceIdx = findHeaderIndex(headers, "Variant Price");
 
   const rawMatch = matchIdx >= 0 ? (row[matchIdx] ?? "") : "";
+  const rawTitle = titleIdx >= 0 ? (row[titleIdx] ?? "") : "";
   const rawSku = skuIdx >= 0 ? (row[skuIdx] ?? "") : "";
   const rawBarcode = barcodeIdx >= 0 ? (row[barcodeIdx] ?? "") : "";
   const opt1Val = opt1Idx >= 0 ? (row[opt1Idx] ?? "") : "";
@@ -1022,6 +1118,7 @@ function isStoreRowImageOnly(
 
   return (
     rawMatch.trim() === "" &&
+    rawTitle.trim() === "" &&
     rawSku.trim() === "" &&
     rawBarcode.trim() === "" &&
     opt1Val.trim() === "" &&

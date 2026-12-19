@@ -7,7 +7,10 @@ import {
   hasSmartQuotes,
   replaceSmartQuotes,
   findHeaderIndex,
+  parseFlexibleNumber,
+  formatPrice,
 } from "./shopifySchema";
+import { SHOPIFY_INVENTORY_CSV_HEADERS } from "./patcher";
 
 export type ValidationIssueCode =
   | "NON_CONTIGUOUS_HANDLES"
@@ -18,7 +21,8 @@ export type ValidationIssueCode =
   | "BLANK_INVENTORY_QTY"
   | "DUPLICATE_OPTION_COMBO"
   | "HEADER_ISSUE"
-  | "MALFORMED_IMAGE_URL";
+  | "MALFORMED_IMAGE_URL"
+  | "INVALID_STATUS";
 
 export type IssueSeverity = "error" | "warning";
 
@@ -121,21 +125,21 @@ const CATEGORY_METADATA: readonly CategoryMetadata[] = [
   },
   {
     code: "EUROPEAN_DECIMAL_COMMA",
-    label: "European Decimal Commas",
+    label: "Price & Number Formatting",
     description:
-      "Numeric price, cost, and weight columns must use dot decimals (39.95) instead of comma decimals (39,95).",
+      "Numeric price, cost, and weight columns must use plain dot decimals (39.95) with no comma decimals or currency symbols.",
   },
   {
     code: "INVALID_INVENTORY_POLICY",
     label: "Invalid Inventory Policy",
     description:
-      "Variant Inventory Policy must be either 'deny' or 'continue' on active variant rows.",
+      "Variant Inventory Policy must be lowercase 'deny' or 'continue' on active variant rows.",
   },
   {
     code: "BLANK_INVENTORY_QTY",
-    label: "Blank Inventory Quantity",
+    label: "Invalid / Blank Inventory Qty",
     description:
-      "Rows tracked by 'shopify' require a numeric Variant Inventory Qty value.",
+      "Rows tracked by 'shopify' require a non-negative integer Variant Inventory Qty value.",
   },
   {
     code: "DUPLICATE_OPTION_COMBO",
@@ -155,6 +159,12 @@ const CATEGORY_METADATA: readonly CategoryMetadata[] = [
     description:
       "Image Src and Variant Image values must be valid http:// or https:// URLs without whitespace.",
   },
+  {
+    code: "INVALID_STATUS",
+    label: "Invalid Product Status",
+    description:
+      "Status must be lowercase 'active', 'draft', or 'archived' (Shopify rejects uppercase or custom statuses).",
+  },
 ] as const;
 
 const CATEGORY_LABEL_MAP: Record<ValidationIssueCode, string> = CATEGORY_METADATA.reduce(
@@ -172,8 +182,28 @@ const ALL_AUTO_FIXABLE_CATEGORIES: readonly ValidationIssueCode[] = [
   "INVALID_INVENTORY_POLICY",
   "BLANK_INVENTORY_QTY",
   "MALFORMED_IMAGE_URL",
+  "INVALID_STATUS",
   "NON_CONTIGUOUS_HANDLES",
 ];
+
+const VALID_SHOPIFY_STATUSES = new Set(["active", "draft", "archived"]);
+
+const AUTO_FIX_STATUS_ALIASES: Readonly<Record<string, "active" | "draft" | "archived">> = {
+  active: "active",
+  published: "active",
+  publish: "active",
+  enabled: "active",
+  live: "active",
+  draft: "draft",
+  unpublished: "draft",
+  hidden: "draft",
+  disabled: "draft",
+  archived: "archived",
+  archive: "archived",
+};
+
+const NON_NEGATIVE_INT_RE = /^\d+$/;
+const NEGATIVE_INT_RE = /^-\d+$/;
 
 const NUMERIC_HEADER_LOWER_SET = new Set(
   SHOPIFY_NUMERIC_HEADERS.map((header) => header.trim().toLowerCase())
@@ -363,10 +393,17 @@ function suggestOfficialHeader(trimmedHeader: string): string | undefined {
 
 /**
  * Detect European decimal comma notation (e.g. "39,95", "1.299,50", "€19,99")
- * and return the dot-decimal Shopify representation, or null if not an EU decimal comma.
+ * OR currency symbols/ISO codes in numeric Shopify fields (e.g. "$199.00", "199.00 USD")
+ * and return the plain dot-decimal Shopify representation, or null if already clean.
  */
 function detectEuropeanDecimalComma(raw: string): string | null {
-  if (!raw || !raw.includes(",")) return null;
+  if (!raw || raw.trim() === "") return null;
+
+  const trimmed = raw.trim();
+  // Already a clean plain Shopify number (e.g. "39.95", "460", "0")
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    return null;
+  }
 
   let s = replaceSmartQuotes(raw).value.trim();
   if (!s) return null;
@@ -377,13 +414,13 @@ function detectEuropeanDecimalComma(raw: string): string | null {
 
   // Strip leading or trailing currency symbols / ISO codes while keeping any negative sign.
   let cleaned = s
-    .replace(/^(?:(?:EUR|USD|GBP|CAD|AUD|CHF|PLN|SEK|NOK|DKK)\s*|[€$£¥₹]\s*)/i, "")
-    .replace(/(?:\s*(?:EUR|USD|GBP|CAD|AUD|CHF|PLN|SEK|NOK|DKK)|\s*[€$£¥₹])$/i, "")
+    .replace(/^(?:(?:EUR|USD|GBP|CAD|AUD|NZD|CHF|INR|JPY|PLN|SEK|NOK|DKK)\s*|[€$£¥₹]\s*)/i, "")
+    .replace(/(?:\s*(?:EUR|USD|GBP|CAD|AUD|NZD|CHF|INR|JPY|PLN|SEK|NOK|DKK)|\s*[€$£¥₹])$/i, "")
     .trim();
 
   // Also handle "-€19,99" or "- EUR 19,99"
   cleaned = cleaned
-    .replace(/^(-)\s*(?:(?:EUR|USD|GBP|CAD|AUD|CHF|PLN|SEK|NOK|DKK)\s*|[€$£¥₹]\s*)/i, "$1")
+    .replace(/^(-)\s*(?:(?:EUR|USD|GBP|CAD|AUD|NZD|CHF|INR|JPY|PLN|SEK|NOK|DKK)\s*|[€$£¥₹]\s*)/i, "$1")
     .trim();
 
   if (EU_SIMPLE_DECIMAL_RE.test(cleaned)) {
@@ -396,6 +433,19 @@ function detectEuropeanDecimalComma(raw: string): string | null {
 
   if (EU_SPACE_THOUSANDS_DECIMAL_RE.test(cleaned)) {
     return cleaned.replace(/[\s\u00A0]/g, "").replace(",", ".");
+  }
+
+  // Catch currency symbols / ISO codes / US thousands commas on dot-decimal values (e.g. "$199.00", "199.00 USD", "$1,299.50")
+  const hasCurrencyOrThousands =
+    /[$€£¥₹]|(?:USD|EUR|GBP|CAD|AUD|NZD|CHF|INR|JPY|PLN|SEK|NOK|DKK)/i.test(s) ||
+    /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(cleaned);
+  if (hasCurrencyOrThousands) {
+    const parsed = parseFlexibleNumber(s);
+    if (parsed.value !== null) {
+      return Number.isInteger(parsed.value) && !s.includes(".") && !s.includes(",")
+        ? String(parsed.value)
+        : formatPrice(parsed.value);
+    }
   }
 
   return null;
@@ -678,8 +728,10 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
         code: "EUROPEAN_DECIMAL_COMMA",
         severity: "error",
         autoFixable: true,
-        title: `European decimal comma in ${colName} (row ${csvRow})`,
-        description: `Value "${raw.trim()}" in "${colName}" uses a comma decimal separator. Shopify requires dot-decimal formatting ("${suggested}").`,
+        title: raw.includes(",")
+          ? `European decimal comma in ${colName} (row ${csvRow})`
+          : `Formatted price/number in ${colName} (row ${csvRow})`,
+        description: `Value "${raw.trim()}" in "${colName}" is not plain dot-decimal format. Shopify requires plain numeric formatting ("${suggested}") without commas or currency symbols.`,
         rowNumbers: [csvRow],
         rowIndex,
         colIndex,
@@ -712,7 +764,9 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
 
       if (!hasVariantSignal) continue;
 
-      if (!VALID_INVENTORY_POLICIES.has(trimmedPolicy.toLowerCase())) {
+      if (!VALID_INVENTORY_POLICIES.has(trimmedPolicy)) {
+        const lowerPolicy = trimmedPolicy.toLowerCase();
+        const isCasingOnly = VALID_INVENTORY_POLICIES.has(lowerPolicy);
         const csvRow = toCsvRowNumber(rowIndex);
         issues.push({
           id: nextId("INVALID_INVENTORY_POLICY"),
@@ -720,13 +774,15 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
           severity: "error",
           autoFixable: true,
           title: `Invalid inventory policy "${trimmedPolicy}" (row ${csvRow})`,
-          description: `Variant Inventory Policy on row ${csvRow} is "${trimmedPolicy}", but Shopify only accepts "deny" or "continue".`,
+          description: isCasingOnly
+            ? `Variant Inventory Policy on row ${csvRow} is "${trimmedPolicy}", but Shopify requires lowercase "${lowerPolicy}".`
+            : `Variant Inventory Policy on row ${csvRow} is "${trimmedPolicy}", but Shopify only accepts lowercase "deny" or "continue".`,
           rowNumbers: [csvRow],
           rowIndex,
           colIndex: policyCol,
           columnName: policyColName,
           currentValue: rawPolicy,
-          suggestedValue: "deny",
+          suggestedValue: isCasingOnly ? lowerPolicy : "deny",
           handle: rowHandleAt(rowIndex),
         });
       }
@@ -734,7 +790,7 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
   }
 
   // -------------------------------------------------------------------------
-  // 6. BLANK_INVENTORY_QTY
+  // 6. BLANK_INVENTORY_QTY (blank, negative, or non-integer tracked qty)
   // -------------------------------------------------------------------------
   if (trackerCol !== -1 && qtyCol !== -1) {
     const qtyColName = headers[qtyCol];
@@ -744,24 +800,58 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
       if (tracker !== "shopify") continue;
 
       const rawQty = getCell(row, qtyCol);
-      if (rawQty.trim() !== "") continue;
+      const trimmedQty = rawQty.trim();
+      if (NON_NEGATIVE_INT_RE.test(trimmedQty)) continue;
 
       const csvRow = toCsvRowNumber(rowIndex);
-      issues.push({
-        id: nextId("BLANK_INVENTORY_QTY"),
-        code: "BLANK_INVENTORY_QTY",
-        severity: "error",
-        autoFixable: true,
-        title: `Blank inventory quantity on tracked variant (row ${csvRow})`,
-        description: `Row ${csvRow} sets Variant Inventory Tracker to "shopify" while Variant Inventory Qty is blank. Set an integer stock quantity (default "0").`,
-        rowNumbers: [csvRow],
-        rowIndex,
-        colIndex: qtyCol,
-        columnName: qtyColName,
-        currentValue: rawQty,
-        suggestedValue: "0",
-        handle: rowHandleAt(rowIndex),
-      });
+      if (trimmedQty === "") {
+        issues.push({
+          id: nextId("BLANK_INVENTORY_QTY"),
+          code: "BLANK_INVENTORY_QTY",
+          severity: "error",
+          autoFixable: true,
+          title: `Blank inventory quantity on tracked variant (row ${csvRow})`,
+          description: `Row ${csvRow} sets Variant Inventory Tracker to "shopify" while Variant Inventory Qty is blank. Set an integer stock quantity (default "0").`,
+          rowNumbers: [csvRow],
+          rowIndex,
+          colIndex: qtyCol,
+          columnName: qtyColName,
+          currentValue: rawQty,
+          suggestedValue: "0",
+          handle: rowHandleAt(rowIndex),
+        });
+      } else if (NEGATIVE_INT_RE.test(trimmedQty)) {
+        issues.push({
+          id: nextId("BLANK_INVENTORY_QTY"),
+          code: "BLANK_INVENTORY_QTY",
+          severity: "error",
+          autoFixable: true,
+          title: `Negative inventory quantity "${trimmedQty}" (row ${csvRow})`,
+          description: `Row ${csvRow} has negative Variant Inventory Qty "${trimmedQty}". Clamp to "0" so Shopify Admin accepts the import.`,
+          rowNumbers: [csvRow],
+          rowIndex,
+          colIndex: qtyCol,
+          columnName: qtyColName,
+          currentValue: rawQty,
+          suggestedValue: "0",
+          handle: rowHandleAt(rowIndex),
+        });
+      } else {
+        issues.push({
+          id: nextId("BLANK_INVENTORY_QTY"),
+          code: "BLANK_INVENTORY_QTY",
+          severity: "error",
+          autoFixable: false,
+          title: `Non-numeric inventory quantity "${trimmedQty}" (row ${csvRow})`,
+          description: `Row ${csvRow} has invalid Variant Inventory Qty "${trimmedQty}" while tracked by "shopify". Enter a whole number (e.g. "0" or "25").`,
+          rowNumbers: [csvRow],
+          rowIndex,
+          colIndex: qtyCol,
+          columnName: qtyColName,
+          currentValue: rawQty,
+          handle: rowHandleAt(rowIndex),
+        });
+      }
     }
   }
 
@@ -980,6 +1070,40 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
         columnName: colName,
         currentValue: raw,
         suggestedValue: suggested ?? undefined,
+        handle: rowHandleAt(rowIndex),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 10. INVALID_STATUS
+  // -------------------------------------------------------------------------
+  const statusCol = findHeaderIndex(headers, "Status");
+  if (statusCol !== -1) {
+    const statusColName = headers[statusCol];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const rawStatus = getCell(rows[rowIndex], statusCol);
+      const trimmedStatus = rawStatus.trim();
+      if (!trimmedStatus) continue;
+      if (VALID_SHOPIFY_STATUSES.has(trimmedStatus)) continue;
+
+      const aliasTarget = AUTO_FIX_STATUS_ALIASES[trimmedStatus.toLowerCase()];
+      const csvRow = toCsvRowNumber(rowIndex);
+      issues.push({
+        id: nextId("INVALID_STATUS"),
+        code: "INVALID_STATUS",
+        severity: "error",
+        autoFixable: Boolean(aliasTarget),
+        title: `Invalid Status "${trimmedStatus}" (row ${csvRow})`,
+        description: aliasTarget
+          ? `Status on row ${csvRow} is "${trimmedStatus}", but Shopify only accepts lowercase "active", "draft", or "archived". Auto-fix converts it to "${aliasTarget}".`
+          : `Status on row ${csvRow} is "${trimmedStatus}", which Shopify Admin rejects. Change it to "active", "draft", or "archived".`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex: statusCol,
+        columnName: statusColName,
+        currentValue: rawStatus,
+        suggestedValue: aliasTarget,
         handle: rowHandleAt(rowIndex),
       });
     }
@@ -1225,7 +1349,7 @@ export function applyValidatorFixes(
     recordApplied("EUROPEAN_DECIMAL_COMMA", decimalFixCount);
   }
 
-  // 5. INVALID_INVENTORY_POLICY: replace invalid policy values with defaultInventoryPolicy ("deny")
+  // 5. INVALID_INVENTORY_POLICY: normalize casing or replace invalid policy values with defaultInventoryPolicy ("deny")
   if (enabledCategories.has("INVALID_INVENTORY_POLICY")) {
     let policyFixCount = 0;
     const defaultPolicy = options?.defaultInventoryPolicy ?? "deny";
@@ -1235,8 +1359,11 @@ export function applyValidatorFixes(
       for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
         const raw = getCell(rows[rowIndex], policyCol);
         const trimmed = raw.trim();
-        if (trimmed !== "" && !VALID_INVENTORY_POLICIES.has(trimmed.toLowerCase())) {
-          rows[rowIndex][policyCol] = defaultPolicy;
+        if (trimmed !== "" && !VALID_INVENTORY_POLICIES.has(trimmed)) {
+          const lower = trimmed.toLowerCase();
+          rows[rowIndex][policyCol] = VALID_INVENTORY_POLICIES.has(lower)
+            ? lower
+            : defaultPolicy;
           policyFixCount += 1;
         }
       }
@@ -1245,7 +1372,7 @@ export function applyValidatorFixes(
     recordApplied("INVALID_INVENTORY_POLICY", policyFixCount);
   }
 
-  // 6. BLANK_INVENTORY_QTY: fill blank Variant Inventory Qty with "0" when tracker is "shopify"
+  // 6. BLANK_INVENTORY_QTY: fill blank or clamp negative Variant Inventory Qty to "0" when tracker is "shopify"
   if (enabledCategories.has("BLANK_INVENTORY_QTY")) {
     let qtyFixCount = 0;
     const trackerCol = findHeaderIndex(headers, "Variant Inventory Tracker");
@@ -1254,7 +1381,11 @@ export function applyValidatorFixes(
     if (trackerCol !== -1 && qtyCol !== -1) {
       for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
         const tracker = getCell(rows[rowIndex], trackerCol).trim().toLowerCase();
-        if (tracker === "shopify" && getCell(rows[rowIndex], qtyCol).trim() === "") {
+        const trimmedQty = getCell(rows[rowIndex], qtyCol).trim();
+        if (
+          tracker === "shopify" &&
+          (trimmedQty === "" || NEGATIVE_INT_RE.test(trimmedQty))
+        ) {
           rows[rowIndex][qtyCol] = "0";
           qtyFixCount += 1;
         }
@@ -1283,7 +1414,27 @@ export function applyValidatorFixes(
     recordApplied("MALFORMED_IMAGE_URL", imageFixCount);
   }
 
-  // 8. NON_CONTIGUOUS_HANDLES: stably regroup rows by Handle if any Handle is split
+  // 8. INVALID_STATUS: normalize known Status casing/aliases (Active -> active, published -> active, etc.)
+  if (enabledCategories.has("INVALID_STATUS")) {
+    let statusFixCount = 0;
+    const statusCol = findHeaderIndex(headers, "Status");
+    if (statusCol !== -1) {
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const raw = getCell(rows[rowIndex], statusCol);
+        const trimmed = raw.trim();
+        if (trimmed !== "" && !VALID_SHOPIFY_STATUSES.has(trimmed)) {
+          const aliasTarget = AUTO_FIX_STATUS_ALIASES[trimmed.toLowerCase()];
+          if (aliasTarget) {
+            rows[rowIndex][statusCol] = aliasTarget;
+            statusFixCount += 1;
+          }
+        }
+      }
+    }
+    recordApplied("INVALID_STATUS", statusFixCount);
+  }
+
+  // 9. NON_CONTIGUOUS_HANDLES: stably regroup rows by Handle if any Handle is split
   if (enabledCategories.has("NON_CONTIGUOUS_HANDLES")) {
     const handleCol = findHeaderIndex(headers, "Handle");
     if (handleCol !== -1) {
@@ -1318,5 +1469,135 @@ export function applyValidatorFixes(
     remainingManualCount,
     appliedFixes,
     fixedCsv,
+  };
+}
+
+/**
+ * Export a Shopify-compliant 13-column Inventory CSV from a validated Product CSV
+ * for multi-location stores (Products > Inventory import), carrying forward parent
+ * Title and Option1/2/3 Names per Handle and preserving raw string SKUs.
+ */
+export function exportInventoryCsvFromValidatedSheet(
+  sheet: ParsedSheet,
+  locationName = "Shop location"
+): { csv: string; rowCount: number } {
+  const headers = [...SHOPIFY_INVENTORY_CSV_HEADERS];
+  const srcHeaders = sheet.headers;
+
+  const handleCol = findHeaderIndex(srcHeaders, "Handle");
+  const titleCol = findHeaderIndex(srcHeaders, "Title");
+  const opt1NameCol = findHeaderIndex(srcHeaders, "Option1 Name");
+  const opt1ValCol = findHeaderIndex(srcHeaders, "Option1 Value");
+  const opt2NameCol = findHeaderIndex(srcHeaders, "Option2 Name");
+  const opt2ValCol = findHeaderIndex(srcHeaders, "Option2 Value");
+  const opt3NameCol = findHeaderIndex(srcHeaders, "Option3 Name");
+  const opt3ValCol = findHeaderIndex(srcHeaders, "Option3 Value");
+  const skuCol = findHeaderIndex(srcHeaders, "Variant SKU");
+  const priceCol = findHeaderIndex(srcHeaders, "Variant Price");
+  const qtyCol = findHeaderIndex(srcHeaders, "Variant Inventory Qty");
+  const hsCodeCol =
+    findHeaderIndex(srcHeaders, "HS Code") !== -1
+      ? findHeaderIndex(srcHeaders, "HS Code")
+      : findHeaderIndex(srcHeaders, "Harmonized System Code");
+  const cooCol =
+    findHeaderIndex(srcHeaders, "COO") !== -1
+      ? findHeaderIndex(srcHeaders, "COO")
+      : findHeaderIndex(srcHeaders, "Country of Origin");
+
+  const handleParentMeta = new Map<
+    string,
+    { title: string; opt1Name: string; opt2Name: string; opt3Name: string }
+  >();
+
+  for (const row of sheet.rows) {
+    const handle = getCell(row, handleCol).trim();
+    if (!handle) continue;
+    const existing = handleParentMeta.get(handle) ?? {
+      title: "",
+      opt1Name: "",
+      opt2Name: "",
+      opt3Name: "",
+    };
+    const rowTitle = getCell(row, titleCol);
+    const rowOpt1Name = getCell(row, opt1NameCol);
+    const rowOpt2Name = getCell(row, opt2NameCol);
+    const rowOpt3Name = getCell(row, opt3NameCol);
+
+    if (!existing.title && rowTitle.trim() !== "") existing.title = rowTitle;
+    if (!existing.opt1Name && rowOpt1Name.trim() !== "") {
+      existing.opt1Name = rowOpt1Name;
+    }
+    if (!existing.opt2Name && rowOpt2Name.trim() !== "") {
+      existing.opt2Name = rowOpt2Name;
+    }
+    if (!existing.opt3Name && rowOpt3Name.trim() !== "") {
+      existing.opt3Name = rowOpt3Name;
+    }
+    handleParentMeta.set(handle, existing);
+  }
+
+  const normalizedLocation = locationName.trim() || "Shop location";
+  const outRows: string[][] = [];
+
+  for (const row of sheet.rows) {
+    if (isPureImageOnlyRow(row, opt1ValCol, opt2ValCol, opt3ValCol, skuCol, priceCol)) {
+      continue;
+    }
+
+    const rawQty = getCell(row, qtyCol).trim();
+    if (!NON_NEGATIVE_INT_RE.test(rawQty)) continue;
+
+    const handle = getCell(row, handleCol);
+    const parentMeta = handleParentMeta.get(handle.trim());
+    const rowTitle = getCell(row, titleCol);
+    const title = rowTitle.trim() !== "" ? rowTitle : (parentMeta?.title ?? "");
+
+    const opt1Val = getCell(row, opt1ValCol);
+    const opt2Val = getCell(row, opt2ValCol);
+    const opt3Val = getCell(row, opt3ValCol);
+
+    const rawOpt1Name = getCell(row, opt1NameCol);
+    const rawOpt2Name = getCell(row, opt2NameCol);
+    const rawOpt3Name = getCell(row, opt3NameCol);
+
+    const opt1Name =
+      rawOpt1Name.trim() !== ""
+        ? rawOpt1Name
+        : opt1Val.trim() !== ""
+          ? (parentMeta?.opt1Name ?? "")
+          : "";
+    const opt2Name =
+      rawOpt2Name.trim() !== ""
+        ? rawOpt2Name
+        : opt2Val.trim() !== ""
+          ? (parentMeta?.opt2Name ?? "")
+          : "";
+    const opt3Name =
+      rawOpt3Name.trim() !== ""
+        ? rawOpt3Name
+        : opt3Val.trim() !== ""
+          ? (parentMeta?.opt3Name ?? "")
+          : "";
+
+    outRows.push([
+      handle,
+      title,
+      opt1Name,
+      opt1Val,
+      opt2Name,
+      opt2Val,
+      opt3Name,
+      opt3Val,
+      getCell(row, skuCol),
+      getCell(row, hsCodeCol),
+      getCell(row, cooCol),
+      normalizedLocation,
+      rawQty,
+    ]);
+  }
+
+  return {
+    csv: serializeToCsv(headers, outRows),
+    rowCount: outRows.length,
   };
 }

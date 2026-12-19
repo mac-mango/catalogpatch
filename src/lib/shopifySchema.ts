@@ -333,9 +333,35 @@ export function parseFlexibleNumber(raw: string): ParsedNumberResult {
     s = s.slice(1, -1).trim();
   }
 
-  const withoutCurrency = s.replace(/[$€£¥₹\s]/g, "").replace(/^(USD|EUR|GBP|CAD|AUD)/i, "");
-  const cleanedCurrency = withoutCurrency !== s;
-  s = withoutCurrency;
+  // Strip leading/trailing currency symbols and ISO codes while preserving any leading negative sign
+  let isNegative = false;
+  let working = s;
+  if (working.startsWith("-")) {
+    isNegative = true;
+    working = working.slice(1).trim();
+  }
+
+  const currencyIsoPattern = "(?:USD|EUR|GBP|CAD|AUD|NZD|CHF|INR|JPY|PLN|SEK|NOK|DKK)";
+  const strippedCurrency = working
+    .replace(new RegExp(`^${currencyIsoPattern}\\s*`, "i"), "")
+    .replace(new RegExp(`\\s*${currencyIsoPattern}$`, "i"), "")
+    .replace(/^[$€£¥₹]\s*/, "")
+    .replace(/\s*[$€£¥₹]$/, "")
+    .trim();
+
+  let workingAfterCurrency = strippedCurrency;
+  if (!isNegative && workingAfterCurrency.startsWith("-")) {
+    isNegative = true;
+    workingAfterCurrency = workingAfterCurrency.slice(1).trim();
+  }
+  const finalNoSymbols = workingAfterCurrency
+    .replace(new RegExp(`^${currencyIsoPattern}\\s*`, "i"), "")
+    .replace(new RegExp(`\\s*${currencyIsoPattern}$`, "i"), "")
+    .replace(/[$€£¥₹\s\u00A0]/g, "");
+
+  const reconstructed = `${isNegative ? "-" : ""}${finalNoSymbols}`;
+  const cleanedCurrency = reconstructed !== s.replace(/\s+/g, "");
+  s = reconstructed;
 
   let cleanedFromComma = false;
 

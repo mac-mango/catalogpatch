@@ -1,6 +1,8 @@
 "use client";
 
-import React, { useCallback, useRef, useState } from "react";
+import React, { Suspense, useCallback, useRef, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   CheckCircle2,
   Database,
@@ -70,8 +72,16 @@ const MODE_TABS: ModeTabConfig[] = [
   },
 ];
 
-export function CatalogPatchApp() {
-  const [activeMode, setActiveMode] = useState<WorkspaceMode>("patcher");
+function CatalogPatchAppInner({
+  urlMode,
+}: {
+  urlMode: WorkspaceMode | null;
+}) {
+  const [selectedMode, setSelectedMode] = useState<WorkspaceMode | null>(null);
+  const activeMode: WorkspaceMode = selectedMode ?? urlMode ?? "patcher";
+  const setActiveMode = useCallback((mode: WorkspaceMode) => {
+    setSelectedMode(mode);
+  }, []);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -109,7 +119,7 @@ export function CatalogPatchApp() {
         `Loaded ${sheet.rows.length} new supplier SKU${sheet.rows.length === 1 ? "" : "s"} into New Catalog Builder`
       );
     },
-    [notify]
+    [notify, setActiveMode]
   );
 
   const activeTabConfig =
@@ -305,8 +315,28 @@ export function CatalogPatchApp() {
               100% client-side Shopify CSV toolkit — files never leave your browser.
             </span>
           </div>
-          <div className="flex items-center gap-4">
-            <span>All features unlocked in Free Beta</span>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <Link
+              href="/shopify-supplier-price-stock-updater"
+              className="text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              Price &amp; Stock Updater
+            </Link>
+            <Link
+              href="/shopify-csv-validator"
+              className="text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              CSV Validator
+            </Link>
+            <a
+              href="https://migrate.skupatch.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              WooCommerce &amp; Supplier Migration Tool
+            </a>
+            <span className="text-slate-300 hidden sm:inline">•</span>
             <button
               type="button"
               onClick={() => setFeedbackOpen(true)}
@@ -344,5 +374,26 @@ export function CatalogPatchApp() {
         onClose={() => setFeedbackOpen(false)}
       />
     </div>
+  );
+}
+
+function CatalogPatchAppWithSearchParams() {
+  const searchParams = useSearchParams();
+  const modeParam = searchParams.get("mode");
+  const urlMode: WorkspaceMode | null =
+    modeParam === "patcher" ||
+    modeParam === "builder" ||
+    modeParam === "validator"
+      ? modeParam
+      : null;
+
+  return <CatalogPatchAppInner urlMode={urlMode} />;
+}
+
+export function CatalogPatchApp() {
+  return (
+    <Suspense fallback={<CatalogPatchAppInner urlMode={null} />}>
+      <CatalogPatchAppWithSearchParams />
+    </Suspense>
   );
 }

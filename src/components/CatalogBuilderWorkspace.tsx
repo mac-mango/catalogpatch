@@ -1317,15 +1317,15 @@ export function CatalogBuilderWorkspace({
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                      <th className="whitespace-nowrap px-3.5 py-3 text-right">
+                      <th className="whitespace-nowrap px-2.5 py-3 text-right">
                         Row #
                       </th>
-                      <th className="whitespace-nowrap px-3.5 py-3">
+                      <th className="whitespace-nowrap px-2.5 py-3">
                         Row Type
                       </th>
-                      <th className="whitespace-nowrap px-3.5 py-3">Handle</th>
-                      <th className="whitespace-nowrap px-3.5 py-3">Title</th>
-                      <th className="whitespace-nowrap px-3.5 py-3">
+                      <th className="whitespace-nowrap px-2.5 py-3">Handle</th>
+                      <th className="whitespace-nowrap px-2.5 py-3">Title</th>
+                      <th className="whitespace-nowrap px-2.5 py-3">
                         <span className="inline-flex items-center gap-1.5">
                           <span>Option1</span>
                           {displayOptionNames.opt1 ? (
@@ -1335,7 +1335,7 @@ export function CatalogBuilderWorkspace({
                           ) : null}
                         </span>
                       </th>
-                      <th className="whitespace-nowrap px-3.5 py-3">
+                      <th className="whitespace-nowrap px-2.5 py-3">
                         <span className="inline-flex items-center gap-1.5">
                           <span>Option2</span>
                           {displayOptionNames.opt2 ? (
@@ -1346,7 +1346,7 @@ export function CatalogBuilderWorkspace({
                         </span>
                       </th>
                       {showOption3 ? (
-                        <th className="whitespace-nowrap px-3.5 py-3">
+                        <th className="whitespace-nowrap px-2.5 py-3">
                           <span className="inline-flex items-center gap-1.5">
                             <span>Option3</span>
                             {displayOptionNames.opt3 ? (
@@ -1357,19 +1357,19 @@ export function CatalogBuilderWorkspace({
                           </span>
                         </th>
                       ) : null}
-                      <th className="whitespace-nowrap px-3.5 py-3">
+                      <th className="whitespace-nowrap px-2.5 py-3">
                         Variant SKU
                       </th>
-                      <th className="whitespace-nowrap px-3.5 py-3 text-right">
+                      <th className="whitespace-nowrap px-2.5 py-3 text-right">
                         Variant Price
                       </th>
-                      <th className="whitespace-nowrap px-3.5 py-3 text-right">
+                      <th className="whitespace-nowrap px-2.5 py-3 text-right">
                         Cost
                       </th>
-                      <th className="whitespace-nowrap px-3.5 py-3 text-right">
+                      <th className="whitespace-nowrap px-2.5 py-3 text-right">
                         Qty
                       </th>
-                      <th className="whitespace-nowrap px-3.5 py-3">Status</th>
+                      <th className="whitespace-nowrap px-2.5 py-3">Status</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1397,8 +1397,8 @@ export function CatalogBuilderWorkspace({
                           : "bg-slate-50/35 hover:bg-slate-50/80";
 
                       const inputClass = meta.isDuplicateOption
-                        ? "w-32 rounded-md border border-rose-400 bg-white px-2.5 py-1 text-xs font-medium text-rose-950 focus:border-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
-                        : "w-32 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 hover:border-slate-300 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20";
+                        ? "w-24 rounded-md border border-rose-400 bg-white px-2 py-1 text-xs font-medium text-rose-950 focus:border-rose-600 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                        : "w-24 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800 hover:border-slate-300 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20";
 
                       return (
                         <tr
@@ -1407,11 +1407,11 @@ export function CatalogBuilderWorkspace({
                             isGroupBoundary ? "border-t-2 border-t-slate-200" : ""
                           } ${rowBgClass}`}
                         >
-                          <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-data text-slate-500">
+                          <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-data text-slate-500">
                             {meta.outputRowIndex + 1}
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2.5">
+                          <td className="whitespace-nowrap px-2.5 py-2.5">
                             {meta.isParentRow ? (
                               <span className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
                                 Parent
@@ -1423,11 +1423,11 @@ export function CatalogBuilderWorkspace({
                             )}
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2.5 font-data text-slate-800">
+                          <td className="whitespace-nowrap px-2.5 py-2.5 font-data text-slate-800">
                             {meta.handle}
                           </td>
 
-                          <td className="min-w-[200px] px-3.5 py-2.5">
+                          <td className="min-w-[160px] px-2.5 py-2.5">
                             {meta.isParentRow ? (
                               <span className="font-medium text-slate-900">
                                 {meta.title}
@@ -1439,7 +1439,7 @@ export function CatalogBuilderWorkspace({
                             )}
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2">
+                          <td className="whitespace-nowrap px-2.5 py-2">
                             <input
                               type="text"
                               aria-label={`Row ${meta.outputRowIndex + 1} Option1 value`}
@@ -1456,7 +1456,7 @@ export function CatalogBuilderWorkspace({
                             />
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2">
+                          <td className="whitespace-nowrap px-2.5 py-2">
                             <input
                               type="text"
                               aria-label={`Row ${meta.outputRowIndex + 1} Option2 value`}
@@ -1474,7 +1474,7 @@ export function CatalogBuilderWorkspace({
                           </td>
 
                           {showOption3 ? (
-                            <td className="whitespace-nowrap px-3.5 py-2">
+                            <td className="whitespace-nowrap px-2.5 py-2">
                               <input
                                 type="text"
                                 aria-label={`Row ${meta.outputRowIndex + 1} Option3 value`}
@@ -1492,31 +1492,31 @@ export function CatalogBuilderWorkspace({
                             </td>
                           ) : null}
 
-                          <td className="whitespace-nowrap px-3.5 py-2.5 font-data text-slate-800">
+                          <td className="whitespace-nowrap px-2.5 py-2.5 font-data text-slate-800">
                             {meta.sku || (
                               <span className="text-slate-400">—</span>
                             )}
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-data text-slate-900">
+                          <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-data text-slate-900">
                             {meta.price || (
                               <span className="text-slate-400">—</span>
                             )}
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-data text-slate-600">
+                          <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-data text-slate-600">
                             {costValue || (
                               <span className="text-slate-400">—</span>
                             )}
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-data text-slate-900">
+                          <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-data text-slate-900">
                             {meta.qty || (
                               <span className="text-slate-400">—</span>
                             )}
                           </td>
 
-                          <td className="whitespace-nowrap px-3.5 py-2.5">
+                          <td className="whitespace-nowrap px-2.5 py-2.5">
                             {meta.isDuplicateOption ? (
                               <span className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
                                 <AlertTriangle className="h-3 w-3 shrink-0" />

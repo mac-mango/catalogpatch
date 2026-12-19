@@ -138,11 +138,15 @@ const FIELD_CANDIDATES: ReadonlyArray<
     "Variant Inventory Qty",
     [
       "Variant Inventory Qty",
+      "Stock Qty",
+      "Inventory Qty",
       "Stock",
       "Qty",
       "Quantity",
       "Inventory",
       "Available",
+      "Available Qty",
+      "On Hand",
     ],
   ],
   [
@@ -157,11 +161,14 @@ const FIELD_CANDIDATES: ReadonlyArray<
     "Variant Price",
     [
       "Variant Price",
-      "MSRP",
-      "Retail Price",
-      "Regular price",
-      "Price",
+      "New Price",
       "Unit Price",
+      "Price",
+      "Retail Price",
+      "Selling Price",
+      "Sale Price",
+      "MSRP",
+      "Regular price",
     ],
   ],
   [
@@ -170,6 +177,8 @@ const FIELD_CANDIDATES: ReadonlyArray<
       "Variant Compare At Price",
       "Compare At Price",
       "Compare-at Price",
+      "Compare At",
+      "Compare-At",
       "RRP",
       "List Price",
     ],
@@ -352,33 +361,41 @@ function formatMoneyField(raw: string): string {
   const cleaned = cleanText(raw);
   if (cleaned === "") return "";
   const parsed = parseFlexibleNumber(cleaned);
-  if (parsed.value !== null) {
+  if (parsed.value !== null && parsed.value >= 0) {
     return formatPrice(parsed.value);
   }
-  return cleaned;
+  return "";
 }
 
 function formatQtyField(raw: string, tracker: string): string {
   const cleaned = cleanText(raw);
+  const isShopifyTracked = tracker.trim().toLowerCase() === "shopify";
   if (cleaned === "") {
-    return tracker.trim().toLowerCase() === "shopify" ? "0" : "";
+    return isShopifyTracked ? "0" : "";
   }
   const parsed = parseFlexibleNumber(cleaned);
   if (parsed.value !== null) {
     return formatQuantity(parsed.value);
   }
-  return cleaned;
+  return isShopifyTracked ? "0" : "";
 }
 
 function formatGramsField(raw: string): string {
   const cleaned = cleanText(raw);
   if (cleaned === "") return "";
+  const kgMatch = cleaned.match(/^(.+?)\s*(?:kg|kilograms?)$/i);
+  if (kgMatch) {
+    const parsedKg = parseFlexibleNumber(kgMatch[1].trim());
+    if (parsedKg.value !== null) {
+      return String(Math.max(0, Math.round(parsedKg.value * 1000)));
+    }
+  }
   const withoutUnit = cleaned.replace(/\s*(g|grams?)$/i, "").trim();
   const parsed = parseFlexibleNumber(withoutUnit);
   if (parsed.value !== null) {
-    return String(Math.max(0, parsed.value));
+    return String(Math.max(0, Math.round(parsed.value)));
   }
-  return cleaned;
+  return "";
 }
 
 function formatImageSrc(raw: string): string {

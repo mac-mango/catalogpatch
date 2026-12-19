@@ -16,10 +16,14 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://www.skupatch.com"),
   title:
     "SkuPatch — Browser-Local Shopify CSV Patcher, Migration Converter & Validator",
   description:
     "Update Shopify prices and inventory from supplier spreadsheets without breaking row order, variant IDs, or image links. 100% browser-local with zero uploads or OAuth.",
+  alternates: {
+    canonical: "/",
+  },
   openGraph: {
     title:
       "SkuPatch — Browser-Local Shopify CSV Patcher, Migration Converter & Validator",

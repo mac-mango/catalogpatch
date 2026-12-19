@@ -12,6 +12,8 @@ import {
   Download,
   FileCheck2,
   Filter,
+  MapPin,
+  PackageCheck,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -31,6 +33,7 @@ import {
   type ValidationIssueCode,
   applyValidatorFixes,
   auditShopifyCsv,
+  exportInventoryCsvFromValidatedSheet,
 } from "@/lib/validator";
 import { getSampleMode3Sheet } from "@/lib/sampleData";
 import { FileDropzone } from "@/components/FileDropzone";
@@ -81,21 +84,21 @@ const PREFLIGHT_CHECKS_PREVIEW: readonly PreflightCheckPreview[] = [
   },
   {
     code: "EUROPEAN_DECIMAL_COMMA",
-    label: "European Decimal Commas",
-    summary: "Normalizes comma decimals (39,95) in price, cost, and weight columns to dot decimals.",
+    label: "Price & Number Formatting",
+    summary: "Normalizes comma decimals (39,95) and currency symbols ($199.00) to plain dot decimals.",
     mode: "Auto-Fix",
   },
   {
     code: "INVALID_INVENTORY_POLICY",
     label: "Invalid Inventory Policy",
-    summary: "Replaces invalid policies (like backorder) with Shopify's required deny or continue.",
+    summary: "Fixes uppercase or invalid policies (DENY, backorder) to Shopify's lowercase deny or continue.",
     mode: "Auto-Fix",
   },
   {
     code: "BLANK_INVENTORY_QTY",
-    label: "Blank Inventory Quantity",
-    summary: "Fills missing integer quantities with 0 on variants tracked by Shopify.",
-    mode: "Auto-Fix",
+    label: "Invalid / Blank Inventory Qty",
+    summary: "Fills blank or negative quantities with 0 and flags non-numeric text on Shopify-tracked rows.",
+    mode: "Hybrid",
   },
   {
     code: "DUPLICATE_OPTION_COMBO",
@@ -115,18 +118,25 @@ const PREFLIGHT_CHECKS_PREVIEW: readonly PreflightCheckPreview[] = [
     summary: "Prepends https:// to bare or protocol-relative URLs and flags invalid image paths.",
     mode: "Hybrid",
   },
+  {
+    code: "INVALID_STATUS",
+    label: "Invalid Product Status",
+    summary: "Normalizes uppercase/alias statuses (Active, published) to active/draft/archived and flags unknown values.",
+    mode: "Hybrid",
+  },
 ] as const;
 
 const CATEGORY_LABELS: Readonly<Record<ValidationIssueCode, string>> = {
   NON_CONTIGUOUS_HANDLES: "Non-Contiguous Handles",
   SCIENTIFIC_NOTATION_BARCODE: "Scientific Notation Barcodes",
   SMART_QUOTES: "Curly / Smart Quotes",
-  EUROPEAN_DECIMAL_COMMA: "European Decimal Commas",
+  EUROPEAN_DECIMAL_COMMA: "Price & Number Formatting",
   INVALID_INVENTORY_POLICY: "Invalid Inventory Policy",
-  BLANK_INVENTORY_QTY: "Blank Inventory Quantity",
+  BLANK_INVENTORY_QTY: "Invalid / Blank Inventory Qty",
   DUPLICATE_OPTION_COMBO: "Duplicate Option Combinations",
   HEADER_ISSUE: "Header Formatting & Schema",
   MALFORMED_IMAGE_URL: "Malformed Image URLs",
+  INVALID_STATUS: "Invalid Product Status",
 };
 
 function pluralize(count: number, singular: string, plural: string): string {
@@ -154,6 +164,10 @@ function getEffectiveSuggestedValue(
   defaultInventoryPolicy: "deny" | "continue"
 ): string | undefined {
   if (issue.code === "INVALID_INVENTORY_POLICY") {
+    const lowerCurrent = (issue.currentValue ?? "").trim().toLowerCase();
+    if (lowerCurrent === "deny" || lowerCurrent === "continue") {
+      return lowerCurrent;
+    }
     return defaultInventoryPolicy;
   }
   if (issue.code === "NON_CONTIGUOUS_HANDLES") {
@@ -180,6 +194,10 @@ function getManualInputPlaceholder(issue: ValidationIssue): string {
       return "Enter unique option value";
     case "MALFORMED_IMAGE_URL":
       return "https://cdn.example.com/image.jpg";
+    case "BLANK_INVENTORY_QTY":
+      return "Enter integer stock (e.g. 0)";
+    case "INVALID_STATUS":
+      return "active, draft, or archived";
     case "HEADER_ISSUE":
       return issue.suggestedValue
         ? `Suggested: ${issue.suggestedValue}`
@@ -206,6 +224,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
   const [isFixSummaryExpanded, setIsFixSummaryExpanded] = useState(true);
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const [hasModifiedSheet, setHasModifiedSheet] = useState(false);
+  const [inventoryLocation, setInventoryLocation] = useState("Shop location");
 
   const report = useMemo(() => {
     if (!workingSheet) return null;
@@ -240,7 +259,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
       const initial = auditShopifyCsv(nextSheet);
       if (initial.summary.totalIssues === 0) {
         onNotify(
-          `Audited ${nextSheet.fileName} (${nextSheet.rows.length.toLocaleString()} rows) — all 9 Shopify pre-flight checks passed.`
+          `Audited ${nextSheet.fileName} (${nextSheet.rows.length.toLocaleString()} rows) — all ${initial.summary.totalCategories} Shopify pre-flight checks passed.`
         );
       } else {
         onNotify(
@@ -660,6 +679,26 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
     );
   };
 
+  const handleDownloadInventoryCsv = () => {
+    if (!workingSheet) return;
+    const location = inventoryLocation.trim() || "Shop location";
+    const { csv, rowCount } = exportInventoryCsvFromValidatedSheet(
+      workingSheet,
+      location
+    );
+    if (rowCount === 0) {
+      onNotify(
+        "No rows with valid integer Variant Inventory Qty found to export. Fix inventory quantities first."
+      );
+      return;
+    }
+    const targetFileName = "skupatch-inventory.csv";
+    downloadCsvFile(csv, targetFileName);
+    onNotify(
+      `Exported ${pluralize(rowCount, "variant inventory row", "variant inventory rows")} for "${location}" to ${targetFileName}.`
+    );
+  };
+
   const handleToggleCategoryFilter = (code: ValidationIssueCode) => {
     setActiveCategory((prev) => (prev === code ? "ALL" : code));
   };
@@ -758,7 +797,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
             id="validator-upload"
             badge="Pre-Flight Audit"
             label="Upload Shopify Product CSV"
-            sublabel="Drop any Shopify product export or Excel-edited CSV to run all 9 pre-flight checks locally in your browser."
+            sublabel="Drop any Shopify product export or Excel-edited CSV to run all 10 pre-flight checks locally in your browser."
             accept=".csv,text/csv"
             acceptHint=".csv (UTF-8)"
             sheet={workingSheet}
@@ -768,13 +807,13 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
         </div>
       </section>
 
-      {/* Empty State: 9 Pre-Flight Checks Preview */}
+      {/* Empty State: 10 Pre-Flight Checks Preview */}
       {!workingSheet || !report ? (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                9 Automated Shopify Import Pre-Flight Checks
+                10 Automated Shopify Import Pre-Flight Checks
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
                 Upload a Shopify CSV above or load the broken Excel-edited sample
@@ -930,19 +969,58 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
               <div
                 id="validator-multilocation-notice"
                 role="note"
-                className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs sm:text-sm text-amber-950"
+                className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3.5 space-y-3 text-amber-950"
               >
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
-                <p className="leading-relaxed">
-                  <span className="font-semibold">
-                    Multi-Location Store Notice:
-                  </span>{" "}
-                  If your Shopify store uses 2+ warehouses or fulfillment app
-                  locations, Shopify&apos;s Product CSV ignores stock quantity
-                  updates. Export the separate Inventory CSV below and upload it
-                  under{" "}
-                  <span className="font-semibold">Products &gt; Inventory</span>.
-                </p>
+                <div className="flex items-start gap-2.5 text-xs sm:text-sm">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+                  <p className="leading-relaxed">
+                    <span className="font-semibold">
+                      Multi-Location Store Notice:
+                    </span>{" "}
+                    If your Shopify store uses 2+ warehouses or fulfillment app
+                    locations, Shopify&apos;s Product CSV ignores stock quantity
+                    updates. Export the separate Inventory CSV below and upload
+                    it under{" "}
+                    <span className="font-semibold">Products &gt; Inventory</span>
+                    .
+                  </p>
+                </div>
+
+                <div className="flex flex-col gap-2.5 border-t border-amber-200/80 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-300/80 bg-white px-2.5 py-1.5">
+                      <MapPin className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                      <label
+                        htmlFor="validator-inventory-location-input"
+                        className="text-xs font-semibold text-slate-700 whitespace-nowrap"
+                      >
+                        Location
+                      </label>
+                      <input
+                        id="validator-inventory-location-input"
+                        type="text"
+                        value={inventoryLocation}
+                        onChange={(e) => setInventoryLocation(e.target.value)}
+                        placeholder="Shop location"
+                        className="w-40 sm:w-48 border-l border-slate-200 pl-2 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      id="validator-export-inventory-csv-btn"
+                      type="button"
+                      onClick={handleDownloadInventoryCsv}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3.5 py-2 text-xs font-semibold text-amber-950 shadow-2xs hover:bg-amber-100/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-1 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <PackageCheck className="h-4 w-4 shrink-0 text-amber-700" />
+                      Export Inventory-Only CSV
+                    </button>
+                  </div>
+
+                  <span className="font-data text-[11px] text-amber-900/80">
+                    Products &gt; Inventory format • Raw string SKUs preserved
+                  </span>
+                </div>
               </div>
             ) : null}
 
@@ -974,7 +1052,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                 <p className="mt-1 text-xs text-slate-500">
                   {report.summary.passedCategories ===
                   report.summary.totalCategories
-                    ? "All 9 audit rules clean"
+                    ? `All ${report.summary.totalCategories} audit rules clean`
                     : `${pluralize(
                         report.summary.totalCategories -
                           report.summary.passedCategories,
@@ -1309,7 +1387,8 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                           <span className="font-data font-semibold">
                             skupatch-fixed.csv
                           </span>{" "}
-                          passes all 9 Shopify pre-flight checks cleanly.
+                          passes all {report.summary.totalCategories} Shopify
+                          pre-flight checks cleanly.
                         </p>
                       )}
                     </div>
@@ -1346,12 +1425,12 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
             </section>
           ) : null}
 
-          {/* 3. 9-Check Audit Matrix */}
+          {/* 3. 10-Check Audit Matrix */}
           <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  9-Check Shopify Pre-Flight Matrix
+                  {report.summary.totalCategories}-Check Shopify Pre-Flight Matrix
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Click any check card to filter the detailed issues table below,
@@ -1556,7 +1635,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
                   <CheckCircle2 className="h-6 w-6" />
                 </div>
                 <h4 className="mt-3 text-base font-semibold text-slate-900">
-                  All 9 Shopify Pre-Flight Checks Passed
+                  All {report.summary.totalCategories} Shopify Pre-Flight Checks Passed
                 </h4>
                 <p className="mt-1 text-sm text-slate-600 max-w-lg mx-auto">
                   Zero blocking errors and zero warnings across{" "}
