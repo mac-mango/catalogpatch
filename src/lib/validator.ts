@@ -183,7 +183,7 @@ const CATEGORY_METADATA: readonly CategoryMetadata[] = [
     code: "INVALID_FULFILLMENT_OR_BOOLEAN",
     label: "Fulfillment Service & Booleans",
     description:
-      "Variant Fulfillment Service must be 'manual' (or a valid handle) and Published / Variant Taxable / Variant Requires Shipping must be TRUE or FALSE.",
+      "Variant Fulfillment Service must be lowercase 'manual' (or 'gift_card') and Published / Variant Taxable / Variant Requires Shipping must be TRUE or FALSE.",
   },
   {
     code: "BLANK_HANDLE",
@@ -253,23 +253,7 @@ const VALID_SHOPIFY_STATUSES = new Set(["active", "draft", "archived"]);
 
 const VALID_HANDLE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
-const INVALID_FULFILLMENT_KEYWORDS = new Set([
-  "shopify",
-  "true",
-  "false",
-  "yes",
-  "no",
-  "none",
-  "null",
-  "n/a",
-  "na",
-  "default",
-  "auto",
-  "automatic",
-  "self",
-  "0",
-  "1",
-]);
+const VALID_FULFILLMENT_SERVICES = new Set(["manual", "gift_card"]);
 
 const BOOLEAN_HEADER_NAMES = [
   "Published",
@@ -666,10 +650,7 @@ function buildDirtyHandlePlan(
 }
 
 function isValidFulfillmentService(raw: string): boolean {
-  if (raw !== raw.trim()) return false;
-  if (raw === "manual") return true;
-  if (!VALID_HANDLE_RE.test(raw)) return false;
-  return !INVALID_FULFILLMENT_KEYWORDS.has(raw);
+  return VALID_FULFILLMENT_SERVICES.has(raw);
 }
 
 function getAutoFixedShopifyBoolean(raw: string): "TRUE" | "FALSE" | null {
@@ -1483,7 +1464,7 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
         severity: "error",
         autoFixable: true,
         title: `Invalid fulfillment service "${rawFulfillment.trim()}" (row ${csvRow})`,
-        description: `Variant Fulfillment Service on row ${csvRow} is "${rawFulfillment}", but Shopify requires "manual" or a valid lowercase fulfillment service handle. Auto-fix sets it to "manual".`,
+        description: `Variant Fulfillment Service on row ${csvRow} is "${rawFulfillment}", which Shopify rejects with "Fulfillment service is not defined for your shop" unless set to lowercase "manual" (or "gift_card"). Auto-fix sets it to "manual".`,
         rowNumbers: [csvRow],
         rowIndex,
         colIndex: fulfillmentCol,

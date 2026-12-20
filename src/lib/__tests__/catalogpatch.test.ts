@@ -1817,8 +1817,8 @@ describe("6 Targeted Edge-Case Bugfixes", () => {
     const edgeCaseCsv = [
       "Handle,Title,Published,Option1 Name,Option1 Value,Variant SKU,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy,Variant Fulfillment Service,Variant Price,Variant Requires Shipping,Variant Taxable,Image Src,Status",
       '"Café Shirt™ — 2026!",Café Shirt,yes,Size,S,CAFE-S,shopify,10,deny,Manual,49.00,1,yes,"  https://cdn.example.com/cafe-s.jpg  ",active',
-      '"Café Shirt™ — 2026!",,no,,M,CAFE-M,shopify,8,deny,FBA,49.00,0,no,https://cdn.example.com/cafe-m.jpg,active',
-      "Clean Product,Clean Product,TRUE,Title,Default Title,CLN-1,shopify,5,deny,shipbob,25.00,TRUE,FALSE,https://cdn.example.com/clean.jpg,active",
+      '"Café Shirt™ — 2026!",,no,,M,CAFE-M,shopify,8,deny,in-house,49.00,0,no,https://cdn.example.com/cafe-m.jpg,active',
+      "Clean Product,Clean Product,TRUE,Title,Default Title,CLN-1,shopify,5,deny,gift_card,25.00,TRUE,FALSE,https://cdn.example.com/clean.jpg,active",
       "Cafe Shirt!,Cafe Shirt Alt,maybe,Title,Default Title,CAFE-ALT,shopify,3,deny,ShipBob 3PL,55.00,TRUE,TRUE,https://cdn.example.com/alt.jpg,active",
     ].join("\n");
 
@@ -1838,8 +1838,8 @@ describe("6 Targeted Edge-Case Bugfixes", () => {
       (i) => i.code === "INVALID_FULFILLMENT_OR_BOOLEAN"
     );
     // Row 2: Manual, yes (Published), 1 (Shipping), yes (Taxable) = 4
-    // Row 3: FBA, no (Published), 0 (Shipping), no (Taxable) = 4
-    // Row 4: shipbob (valid lowercase handle!) + TRUE/TRUE/FALSE = 0 issues!
+    // Row 3: in-house (arbitrary slug flagged!), no (Published), 0 (Shipping), no (Taxable) = 4
+    // Row 4: gift_card (allowed built-in!) + TRUE/TRUE/FALSE = 0 issues!
     // Row 5: ShipBob 3PL (auto-fixable) + maybe (manual Published) = 2
     expect(fulfillmentBoolIssues).toHaveLength(10);
     expect(
@@ -1848,6 +1848,10 @@ describe("6 Targeted Edge-Case Bugfixes", () => {
     expect(
       fulfillmentBoolIssues.filter((i) => !i.autoFixable).map((i) => i.currentValue)
     ).toEqual(["maybe"]);
+    const inHouseIssue = fulfillmentBoolIssues.find((i) => i.currentValue === "in-house");
+    expect(inHouseIssue?.autoFixable).toBe(true);
+    expect(inHouseIssue?.suggestedValue).toBe("manual");
+    expect(inHouseIssue?.description).toContain("Fulfillment service is not defined for your shop");
 
     // 3. Whitespace-only Malformed Image URL is 1-click Auto-Fixable (NOT Manual)
     const imageIssues = report.issues.filter((i) => i.code === "MALFORMED_IMAGE_URL");
@@ -1870,7 +1874,7 @@ describe("6 Targeted Edge-Case Bugfixes", () => {
     expect(fixed.fixedSheet.rows[2][handleIdx]).toBe("clean-product");
     expect(fixed.fixedSheet.rows[3][handleIdx]).toBe("cafe-shirt");
 
-    // Booleans & Fulfillment Services normalized, while valid "shipbob" is preserved
+    // Booleans & Fulfillment Services normalized, while built-in "gift_card" is preserved
     expect(fixed.fixedSheet.rows[0][pubIdx]).toBe("TRUE");
     expect(fixed.fixedSheet.rows[0][shipIdx]).toBe("TRUE");
     expect(fixed.fixedSheet.rows[0][taxIdx]).toBe("TRUE");
@@ -1880,9 +1884,9 @@ describe("6 Targeted Edge-Case Bugfixes", () => {
     expect(fixed.fixedSheet.rows[1][pubIdx]).toBe("FALSE");
     expect(fixed.fixedSheet.rows[1][shipIdx]).toBe("FALSE");
     expect(fixed.fixedSheet.rows[1][taxIdx]).toBe("FALSE");
-    expect(fixed.fixedSheet.rows[1][fulfillIdx]).toBe("manual");
+    expect(fixed.fixedSheet.rows[1][fulfillIdx]).toBe("manual"); // in-house -> manual
 
-    expect(fixed.fixedSheet.rows[2][fulfillIdx]).toBe("shipbob");
+    expect(fixed.fixedSheet.rows[2][fulfillIdx]).toBe("gift_card");
     expect(fixed.fixedSheet.rows[3][fulfillIdx]).toBe("manual");
 
     // Only the unrecognized "maybe" Published value remains as manual
