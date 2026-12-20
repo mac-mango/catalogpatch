@@ -1230,8 +1230,20 @@ export function PatcherWorkspace({
                       </option>
                     ))}
                   </select>
-                  <span className="mt-1 text-[11px] font-data text-slate-500">
-                    → {diffResult.targetColumns.costCol || "No cost col"}
+                  <span
+                    className={`mt-1 text-[11px] font-data ${
+                      !diffResult.targetColumns.costCol &&
+                      diffResult.targetColumns.willAppendCostCol
+                        ? "text-emerald-700 font-medium"
+                        : "text-slate-500"
+                    }`}
+                  >
+                    →{" "}
+                    {diffResult.targetColumns.costCol
+                      ? diffResult.targetColumns.costCol
+                      : diffResult.targetColumns.willAppendCostCol
+                        ? "Will append Cost per item col"
+                        : "No cost col"}
                   </span>
                 </div>
               </div>
@@ -2218,6 +2230,22 @@ export function PatcherWorkspace({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {diffResult.summary.invertedCompareAtCount > 0 ? (
+                    <span
+                      id="patcher-inverted-compare-at-pill"
+                      role="status"
+                      title="Non-blocking warning: Patched Variant Compare At Price is lower than Variant Price on these rows. Shopify hides sale pricing when Compare-at < Price. Export is still allowed."
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 whitespace-nowrap"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      {diffResult.summary.invertedCompareAtCount} inverted sale{" "}
+                      {diffResult.summary.invertedCompareAtCount === 1
+                        ? "price"
+                        : "prices"}{" "}
+                      (Compare-at &lt; Price)
+                    </span>
+                  ) : null}
+
                   {overrideCount > 0 ? (
                     <button
                       type="button"
@@ -2451,8 +2479,13 @@ export function PatcherWorkspace({
 
                         const canEditRow = row.sku.trim() !== "";
                         const compareAtChanged =
+                          Boolean(diffResult.targetColumns.compareAtCol) &&
                           row.newCompareAt !== row.oldCompareAt;
-                        const costChanged = row.newCost !== row.oldCost;
+                        const costChanged =
+                          Boolean(
+                            diffResult.targetColumns.costCol ||
+                              diffResult.targetColumns.willAppendCostCol
+                          ) && row.newCost !== row.oldCost;
 
                         return (
                           <tr
@@ -2623,8 +2656,10 @@ export function PatcherWorkspace({
                                 ) : null}
                               </div>
 
-                              {compareAtChanged || costChanged ? (
-                                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-data text-[11px] text-slate-500">
+                              {compareAtChanged ||
+                              costChanged ||
+                              row.hasInvertedCompareAt ? (
+                                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-data text-[11px] text-slate-500">
                                   {compareAtChanged ? (
                                     <span>
                                       Compare-at: {row.oldCompareAt || "—"} →{" "}
@@ -2639,6 +2674,15 @@ export function PatcherWorkspace({
                                       <span className="font-semibold text-slate-700">
                                         {row.newCost}
                                       </span>
+                                    </span>
+                                  ) : null}
+                                  {row.hasInvertedCompareAt ? (
+                                    <span
+                                      title={`Non-blocking warning: Patched Variant Compare At Price (${row.newCompareAt}) is lower than Variant Price (${row.newPrice}).`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] font-semibold text-amber-800 whitespace-nowrap"
+                                    >
+                                      <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600" />
+                                      Compare-at ({row.newCompareAt}) &lt; Price
                                     </span>
                                   ) : null}
                                 </div>

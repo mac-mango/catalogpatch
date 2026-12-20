@@ -9,20 +9,28 @@ import {
   findHeaderIndex,
   parseFlexibleNumber,
   formatPrice,
+  slugifyHandle,
 } from "./shopifySchema";
 import { SHOPIFY_INVENTORY_CSV_HEADERS } from "./patcher";
 
 export type ValidationIssueCode =
   | "NON_CONTIGUOUS_HANDLES"
+  | "BLANK_HANDLE"
+  | "DIRTY_HANDLE"
   | "SCIENTIFIC_NOTATION_BARCODE"
   | "SMART_QUOTES"
   | "EUROPEAN_DECIMAL_COMMA"
+  | "NEGATIVE_NUMERIC_VALUE"
   | "INVALID_INVENTORY_POLICY"
   | "BLANK_INVENTORY_QTY"
+  | "MISSING_OPTION_VALUE"
   | "DUPLICATE_OPTION_COMBO"
   | "HEADER_ISSUE"
   | "MALFORMED_IMAGE_URL"
-  | "INVALID_STATUS";
+  | "NON_DIRECT_IMAGE_URL"
+  | "IMAGE_POSITION_ISSUE"
+  | "INVALID_STATUS"
+  | "INVALID_FULFILLMENT_OR_BOOLEAN";
 
 export type IssueSeverity = "error" | "warning";
 
@@ -112,6 +120,12 @@ const CATEGORY_METADATA: readonly CategoryMetadata[] = [
       "All rows sharing a product Handle must appear consecutively in one unbroken block.",
   },
   {
+    code: "DIRTY_HANDLE",
+    label: "Non-URL-Safe Handles",
+    description:
+      "Handles must be lowercase ASCII URL slugs (a-z, 0-9, hyphens) with no spaces, uppercase letters, accents, or symbols.",
+  },
+  {
     code: "SCIENTIFIC_NOTATION_BARCODE",
     label: "Scientific Notation Barcodes",
     description:
@@ -165,6 +179,42 @@ const CATEGORY_METADATA: readonly CategoryMetadata[] = [
     description:
       "Status must be lowercase 'active', 'draft', or 'archived' (Shopify rejects uppercase or custom statuses).",
   },
+  {
+    code: "INVALID_FULFILLMENT_OR_BOOLEAN",
+    label: "Fulfillment Service & Booleans",
+    description:
+      "Variant Fulfillment Service must be 'manual' (or a valid handle) and Published / Variant Taxable / Variant Requires Shipping must be TRUE or FALSE.",
+  },
+  {
+    code: "BLANK_HANDLE",
+    label: "Blank Handles",
+    description:
+      "Every non-empty product or variant row requires a Handle; rows with a Title can be auto-slugified in 1 click.",
+  },
+  {
+    code: "MISSING_OPTION_VALUE",
+    label: "Missing Option Values",
+    description:
+      "Active variant rows (with SKU, Price, or Qty) must fill every Option1/2/3 Value defined on their product's parent row.",
+  },
+  {
+    code: "NEGATIVE_NUMERIC_VALUE",
+    label: "Negative Prices & Weights",
+    description:
+      "Variant Price, Variant Compare At Price, Cost per item, and Variant Grams cannot be negative.",
+  },
+  {
+    code: "IMAGE_POSITION_ISSUE",
+    label: "Orphan & Duplicate Image Positions",
+    description:
+      "Image Position must be blank when Image Src is empty and unique (1..N) across image rows within the same Handle.",
+  },
+  {
+    code: "NON_DIRECT_IMAGE_URL",
+    label: "Non-Direct Image Links",
+    description:
+      "Warns on Google Drive, Dropbox, or cloud viewer links in Image Src that return HTML pages instead of raw image files.",
+  },
 ] as const;
 
 const CATEGORY_LABEL_MAP: Record<ValidationIssueCode, string> = CATEGORY_METADATA.reduce(
@@ -178,15 +228,76 @@ const CATEGORY_LABEL_MAP: Record<ValidationIssueCode, string> = CATEGORY_METADAT
 const ALL_AUTO_FIXABLE_CATEGORIES: readonly ValidationIssueCode[] = [
   "HEADER_ISSUE",
   "SMART_QUOTES",
+  "BLANK_HANDLE",
+  "DIRTY_HANDLE",
   "EUROPEAN_DECIMAL_COMMA",
+  "NEGATIVE_NUMERIC_VALUE",
   "INVALID_INVENTORY_POLICY",
   "BLANK_INVENTORY_QTY",
   "MALFORMED_IMAGE_URL",
   "INVALID_STATUS",
+  "INVALID_FULFILLMENT_OR_BOOLEAN",
   "NON_CONTIGUOUS_HANDLES",
+  "IMAGE_POSITION_ISSUE",
 ];
 
+const NON_NEGATIVE_NUMERIC_HEADER_LOWER_SET = new Set([
+  "variant price",
+  "variant compare at price",
+  "variant compare-at price",
+  "cost per item",
+  "variant grams",
+]);
+
 const VALID_SHOPIFY_STATUSES = new Set(["active", "draft", "archived"]);
+
+const VALID_HANDLE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+const INVALID_FULFILLMENT_KEYWORDS = new Set([
+  "shopify",
+  "true",
+  "false",
+  "yes",
+  "no",
+  "none",
+  "null",
+  "n/a",
+  "na",
+  "default",
+  "auto",
+  "automatic",
+  "self",
+  "0",
+  "1",
+]);
+
+const BOOLEAN_HEADER_NAMES = [
+  "Published",
+  "Variant Taxable",
+  "Variant Requires Shipping",
+] as const;
+
+const TRUE_BOOLEAN_ALIASES = new Set([
+  "true",
+  "yes",
+  "y",
+  "1",
+  "on",
+  "enabled",
+  "published",
+  "t",
+]);
+
+const FALSE_BOOLEAN_ALIASES = new Set([
+  "false",
+  "no",
+  "n",
+  "0",
+  "off",
+  "disabled",
+  "unpublished",
+  "f",
+]);
 
 const AUTO_FIX_STATUS_ALIASES: Readonly<Record<string, "active" | "draft" | "archived">> = {
   active: "active",
@@ -466,13 +577,18 @@ function isValidHttpImageUrl(raw: string): boolean {
 }
 
 /**
- * Return an auto-fixed https:// URL for protocol-relative ("//...") or bare-domain URLs
- * ("cdn.example.com/img.jpg"), or null when the URL is already valid or cannot be auto-fixed.
+ * Return an auto-fixed https:// URL for whitespace-padded valid http(s) URLs,
+ * protocol-relative ("//...") or bare-domain URLs ("cdn.example.com/img.jpg"),
+ * or null when the URL is already valid or cannot be auto-fixed.
  */
 function getAutoFixedImageUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || isValidHttpImageUrl(raw)) return null;
   if (/\s/.test(trimmed)) return null;
+
+  if (raw !== trimmed && isValidHttpImageUrl(trimmed)) {
+    return trimmed;
+  }
 
   if (PROTOCOL_RELATIVE_URL_RE.test(trimmed)) {
     return `https:${trimmed}`;
@@ -483,6 +599,213 @@ function getAutoFixedImageUrl(raw: string): string | null {
   }
 
   return null;
+}
+
+interface DirtyHandleGroupInfo {
+  groupKey: string;
+  displayHandle: string;
+  targetSlug: string;
+  rowIndices: number[];
+}
+
+function buildDirtyHandlePlan(
+  rows: readonly string[][],
+  handleCol: number
+): DirtyHandleGroupInfo[] {
+  if (handleCol === -1) return [];
+
+  const usedSlugs = new Set<string>();
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const raw = getCell(rows[rowIndex], handleCol);
+    if (raw !== "" && VALID_HANDLE_RE.test(raw)) {
+      usedSlugs.add(raw);
+    }
+  }
+
+  const dirtyGroups = new Map<string, DirtyHandleGroupInfo>();
+  const orderedGroups: DirtyHandleGroupInfo[] = [];
+
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const raw = getCell(rows[rowIndex], handleCol);
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (VALID_HANDLE_RE.test(raw)) continue;
+
+    const groupKey = trimmed.toLowerCase();
+    const existing = dirtyGroups.get(groupKey);
+    if (existing) {
+      existing.rowIndices.push(rowIndex);
+      continue;
+    }
+
+    const baseSlug = slugifyHandle(trimmed);
+    let targetSlug = baseSlug;
+
+    // If this dirty handle is only a casing/whitespace variant of an already-valid handle,
+    // normalize directly to that handle so variant grouping stays intact.
+    if (groupKey !== baseSlug) {
+      let suffix = 2;
+      while (usedSlugs.has(targetSlug)) {
+        targetSlug = `${baseSlug}-${suffix}`;
+        suffix += 1;
+      }
+    }
+    usedSlugs.add(targetSlug);
+
+    const entry: DirtyHandleGroupInfo = {
+      groupKey,
+      displayHandle: raw,
+      targetSlug,
+      rowIndices: [rowIndex],
+    };
+    dirtyGroups.set(groupKey, entry);
+    orderedGroups.push(entry);
+  }
+
+  return orderedGroups;
+}
+
+function isValidFulfillmentService(raw: string): boolean {
+  if (raw !== raw.trim()) return false;
+  if (raw === "manual") return true;
+  if (!VALID_HANDLE_RE.test(raw)) return false;
+  return !INVALID_FULFILLMENT_KEYWORDS.has(raw);
+}
+
+function getAutoFixedShopifyBoolean(raw: string): "TRUE" | "FALSE" | null {
+  const lower = raw.trim().toLowerCase();
+  if (TRUE_BOOLEAN_ALIASES.has(lower)) return "TRUE";
+  if (FALSE_BOOLEAN_ALIASES.has(lower)) return "FALSE";
+  return null;
+}
+
+function detectNonDirectImageProvider(raw: string): string | null {
+  if (!isValidHttpImageUrl(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+
+    if (host === "drive.google.com") {
+      if (
+        path.startsWith("/file/d/") ||
+        path.startsWith("/drive/") ||
+        path === "/open"
+      ) {
+        return "Google Drive";
+      }
+    }
+    if (host === "docs.google.com") {
+      return "Google Docs / Drive";
+    }
+    if (host === "dropbox.com" || host === "www.dropbox.com") {
+      const dl = parsed.searchParams.get("dl");
+      const rawParam = parsed.searchParams.get("raw");
+      if (dl !== "1" && rawParam !== "1") {
+        return "Dropbox";
+      }
+    }
+    if (
+      host === "1drv.ms" ||
+      host === "onedrive.live.com" ||
+      host.endsWith(".sharepoint.com")
+    ) {
+      if (
+        !path.includes("download") &&
+        parsed.searchParams.get("download") !== "1"
+      ) {
+        return "OneDrive / SharePoint";
+      }
+    }
+    if (
+      (host === "icloud.com" || host === "www.icloud.com") &&
+      path.includes("/photos")
+    ) {
+      return "iCloud Photos";
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+interface DuplicateImagePositionInfo {
+  handleKey: string;
+  displayHandle: string;
+  duplicatePositions: string[];
+  duplicateRowIndices: number[];
+  allImageRowIndices: number[];
+}
+
+function findDuplicateImagePositions(
+  rows: readonly string[][],
+  handleCol: number,
+  imageSrcCol: number,
+  imagePosCol: number
+): DuplicateImagePositionInfo[] {
+  if (handleCol === -1 || imageSrcCol === -1 || imagePosCol === -1) return [];
+
+  interface HandleImgGroup {
+    displayHandle: string;
+    allImageRowIndices: number[];
+    positions: Map<string, number[]>;
+  }
+
+  const byHandle = new Map<string, HandleImgGroup>();
+
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const row = rows[rowIndex];
+    const displayHandle = getCell(row, handleCol).trim();
+    const imgSrc = getCell(row, imageSrcCol).trim();
+    if (!displayHandle || !imgSrc) continue;
+
+    const handleKey = displayHandle.toLowerCase();
+    let group = byHandle.get(handleKey);
+    if (!group) {
+      group = {
+        displayHandle,
+        allImageRowIndices: [],
+        positions: new Map<string, number[]>(),
+      };
+      byHandle.set(handleKey, group);
+    }
+    group.allImageRowIndices.push(rowIndex);
+
+    const rawPos = getCell(row, imagePosCol).trim();
+    if (!rawPos) continue;
+    const normalizedPos = /^\d+$/.test(rawPos)
+      ? String(parseInt(rawPos, 10))
+      : rawPos;
+    const list = group.positions.get(normalizedPos);
+    if (list) {
+      list.push(rowIndex);
+    } else {
+      group.positions.set(normalizedPos, [rowIndex]);
+    }
+  }
+
+  const results: DuplicateImagePositionInfo[] = [];
+  for (const [handleKey, group] of byHandle.entries()) {
+    const duplicatePositions: string[] = [];
+    const dupRowSet = new Set<number>();
+    for (const [pos, indices] of group.positions.entries()) {
+      if (indices.length >= 2) {
+        duplicatePositions.push(pos);
+        for (const rIdx of indices) dupRowSet.add(rIdx);
+      }
+    }
+    if (duplicatePositions.length > 0) {
+      results.push({
+        handleKey,
+        displayHandle: group.displayHandle,
+        duplicatePositions,
+        duplicateRowIndices: Array.from(dupRowSet).sort((a, b) => a - b),
+        allImageRowIndices: group.allImageRowIndices,
+      });
+    }
+  }
+
+  return results;
 }
 
 interface NonContiguousHandleInfo {
@@ -624,6 +947,33 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
         columnName: handleColName,
         currentValue: entry.displayHandle,
         suggestedValue: "Regroup Handle rows contiguously",
+        handle: entry.displayHandle,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 1b. DIRTY_HANDLE (spaces, uppercase, accents, symbols)
+  // -------------------------------------------------------------------------
+  if (handleCol !== -1) {
+    const dirtyHandles = buildDirtyHandlePlan(rows, handleCol);
+    const handleColName = headers[handleCol];
+
+    for (const entry of dirtyHandles) {
+      const rowNumbers = entry.rowIndices.map(toCsvRowNumber);
+      issues.push({
+        id: nextId("DIRTY_HANDLE"),
+        code: "DIRTY_HANDLE",
+        severity: "error",
+        autoFixable: true,
+        title: `Non-URL-safe Handle "${entry.displayHandle}"`,
+        description: `Handle "${entry.displayHandle}" on CSV ${rowNumbers.length === 1 ? `row ${rowNumbers[0]}` : `rows ${formatRowNumberList(rowNumbers)}`} contains uppercase letters, spaces, accents, or special symbols. Auto-fix slugifies all ${rowNumbers.length} matching ${rowNumbers.length === 1 ? "row" : "rows"} to "${entry.targetSlug}" while preserving product grouping.`,
+        rowNumbers,
+        rowIndex: entry.rowIndices[0],
+        colIndex: handleCol,
+        columnName: handleColName,
+        currentValue: entry.displayHandle,
+        suggestedValue: entry.targetSlug,
         handle: entry.displayHandle,
       });
     }
@@ -1054,16 +1404,22 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
       const csvRow = toCsvRowNumber(rowIndex);
       const suggested = getAutoFixedImageUrl(raw);
       const autoFixable = suggested !== null;
+      const isWhitespaceOnlyFix =
+        autoFixable && raw !== raw.trim() && suggested === raw.trim();
 
       issues.push({
         id: nextId("MALFORMED_IMAGE_URL"),
         code: "MALFORMED_IMAGE_URL",
         severity: "error",
         autoFixable,
-        title: `Malformed image URL in ${colName} (row ${csvRow})`,
-        description: autoFixable
-          ? `Row ${csvRow} has image URL "${raw.trim()}" missing the "https://" protocol. Prepending "https://" produces "${suggested}".`
-          : `Row ${csvRow} has invalid image URL "${raw}" in "${colName}". Shopify requires a full http:// or https:// URL containing no whitespace.`,
+        title: isWhitespaceOnlyFix
+          ? `Image URL has stray whitespace in ${colName} (row ${csvRow})`
+          : `Malformed image URL in ${colName} (row ${csvRow})`,
+        description: isWhitespaceOnlyFix
+          ? `Row ${csvRow} has leading or trailing whitespace around "${suggested}" in "${colName}". Auto-fix trims it to "${suggested}".`
+          : autoFixable
+            ? `Row ${csvRow} has image URL "${raw.trim()}" missing the "https://" protocol. Prepending "https://" produces "${suggested}".`
+            : `Row ${csvRow} has invalid image URL "${raw}" in "${colName}". Shopify requires a full http:// or https:// URL containing no whitespace.`,
         rowNumbers: [csvRow],
         rowIndex,
         colIndex,
@@ -1104,6 +1460,319 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
         columnName: statusColName,
         currentValue: rawStatus,
         suggestedValue: aliasTarget,
+        handle: rowHandleAt(rowIndex),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 11. INVALID_FULFILLMENT_OR_BOOLEAN
+  // -------------------------------------------------------------------------
+  const fulfillmentCol = findHeaderIndex(headers, "Variant Fulfillment Service");
+  if (fulfillmentCol !== -1) {
+    const fulfillmentColName = headers[fulfillmentCol];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const rawFulfillment = getCell(rows[rowIndex], fulfillmentCol);
+      if (rawFulfillment.trim() === "") continue;
+      if (isValidFulfillmentService(rawFulfillment)) continue;
+
+      const csvRow = toCsvRowNumber(rowIndex);
+      issues.push({
+        id: nextId("INVALID_FULFILLMENT_OR_BOOLEAN"),
+        code: "INVALID_FULFILLMENT_OR_BOOLEAN",
+        severity: "error",
+        autoFixable: true,
+        title: `Invalid fulfillment service "${rawFulfillment.trim()}" (row ${csvRow})`,
+        description: `Variant Fulfillment Service on row ${csvRow} is "${rawFulfillment}", but Shopify requires "manual" or a valid lowercase fulfillment service handle. Auto-fix sets it to "manual".`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex: fulfillmentCol,
+        columnName: fulfillmentColName,
+        currentValue: rawFulfillment,
+        suggestedValue: "manual",
+        handle: rowHandleAt(rowIndex),
+      });
+    }
+  }
+
+  for (const boolHeader of BOOLEAN_HEADER_NAMES) {
+    const boolCol = findHeaderIndex(headers, boolHeader);
+    if (boolCol === -1) continue;
+    const boolColName = headers[boolCol];
+
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const rawBool = getCell(rows[rowIndex], boolCol);
+      if (rawBool.trim() === "") continue;
+      if (rawBool === "TRUE" || rawBool === "FALSE") continue;
+
+      const suggestedBool = getAutoFixedShopifyBoolean(rawBool);
+      const csvRow = toCsvRowNumber(rowIndex);
+      issues.push({
+        id: nextId("INVALID_FULFILLMENT_OR_BOOLEAN"),
+        code: "INVALID_FULFILLMENT_OR_BOOLEAN",
+        severity: "error",
+        autoFixable: suggestedBool !== null,
+        title: `Non-boolean ${boolColName} value "${rawBool.trim()}" (row ${csvRow})`,
+        description: suggestedBool
+          ? `${boolColName} on row ${csvRow} is "${rawBool}", but Shopify expects "TRUE" or "FALSE". Auto-fix converts it to "${suggestedBool}".`
+          : `${boolColName} on row ${csvRow} is "${rawBool}", which is not a valid Shopify boolean. Change it to "TRUE" or "FALSE".`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex: boolCol,
+        columnName: boolColName,
+        currentValue: rawBool,
+        suggestedValue: suggestedBool ?? undefined,
+        handle: rowHandleAt(rowIndex),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 12. BLANK_HANDLE
+  // -------------------------------------------------------------------------
+  const titleCol = findHeaderIndex(headers, "Title");
+  if (handleCol !== -1) {
+    const handleColName = headers[handleCol];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const row = rows[rowIndex];
+      if (row.every((cell) => cell.trim() === "")) continue;
+
+      const rawHandle = getCell(row, handleCol);
+      if (rawHandle.trim() !== "") continue;
+
+      const csvRow = toCsvRowNumber(rowIndex);
+      const rawTitle = titleCol !== -1 ? getCell(row, titleCol).trim() : "";
+      const suggestedSlug = rawTitle !== "" ? slugifyHandle(rawTitle) : undefined;
+
+      issues.push({
+        id: nextId("BLANK_HANDLE"),
+        code: "BLANK_HANDLE",
+        severity: "error",
+        autoFixable: Boolean(suggestedSlug),
+        title: `Blank Handle on row ${csvRow}`,
+        description: suggestedSlug
+          ? `Row ${csvRow} has an empty Handle. Auto-fix slugifies Title "${rawTitle}" to "${suggestedSlug}".`
+          : `Row ${csvRow} has an empty Handle and no Title to derive one from. Enter the product Handle manually so Shopify does not reject this row.`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex: handleCol,
+        columnName: handleColName,
+        currentValue: rawHandle,
+        suggestedValue: suggestedSlug,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 13. MISSING_OPTION_VALUE
+  // -------------------------------------------------------------------------
+  if (handleCol !== -1) {
+    const opt1NameCol = findHeaderIndex(headers, "Option1 Name");
+    const opt2NameCol = findHeaderIndex(headers, "Option2 Name");
+    const opt3NameCol = findHeaderIndex(headers, "Option3 Name");
+
+    const activeOptionsByHandle = new Map<
+      string,
+      { opt1Name: string; opt2Name: string; opt3Name: string }
+    >();
+
+    // Pass 1: prefer parent rows with non-empty Title when collecting active Option1/2/3 Names
+    for (let pass = 0; pass < 2; pass++) {
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const row = rows[rowIndex];
+        const handle = getCell(row, handleCol).trim();
+        if (!handle) continue;
+        const hasTitle = titleCol !== -1 && getCell(row, titleCol).trim() !== "";
+        if (pass === 0 && !hasTitle) continue;
+
+        const handleKey = handle.toLowerCase();
+        const existing = activeOptionsByHandle.get(handleKey) ?? {
+          opt1Name: "",
+          opt2Name: "",
+          opt3Name: "",
+        };
+        const n1 = getCell(row, opt1NameCol).trim();
+        const n2 = getCell(row, opt2NameCol).trim();
+        const n3 = getCell(row, opt3NameCol).trim();
+        if (!existing.opt1Name && n1) existing.opt1Name = n1;
+        if (!existing.opt2Name && n2) existing.opt2Name = n2;
+        if (!existing.opt3Name && n3) existing.opt3Name = n3;
+        activeOptionsByHandle.set(handleKey, existing);
+      }
+    }
+
+    const optionSlots: ReadonlyArray<{
+      slotNum: 1 | 2 | 3;
+      valCol: number;
+      getName: (info: { opt1Name: string; opt2Name: string; opt3Name: string }) => string;
+    }> = [
+      { slotNum: 1, valCol: opt1Col, getName: (info) => info.opt1Name },
+      { slotNum: 2, valCol: opt2Col, getName: (info) => info.opt2Name },
+      { slotNum: 3, valCol: opt3Col, getName: (info) => info.opt3Name },
+    ];
+
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const row = rows[rowIndex];
+      const handle = getCell(row, handleCol).trim();
+      if (!handle) continue;
+
+      const activeOpts = activeOptionsByHandle.get(handle.toLowerCase());
+      if (!activeOpts) continue;
+
+      const isActiveVariantRow =
+        getCell(row, skuCol).trim() !== "" ||
+        getCell(row, priceCol).trim() !== "" ||
+        getCell(row, qtyCol).trim() !== "";
+      if (!isActiveVariantRow) continue;
+
+      const csvRow = toCsvRowNumber(rowIndex);
+      for (const slot of optionSlots) {
+        const optionName = slot.getName(activeOpts);
+        if (!optionName || slot.valCol === -1) continue;
+        const rawVal = getCell(row, slot.valCol);
+        if (rawVal.trim() !== "") continue;
+
+        const colName = headers[slot.valCol];
+        issues.push({
+          id: nextId("MISSING_OPTION_VALUE"),
+          code: "MISSING_OPTION_VALUE",
+          severity: "error",
+          autoFixable: false,
+          title: `Missing Option${slot.slotNum} Value ("${optionName}") on row ${csvRow}`,
+          description: `Variant row ${csvRow} under Handle "${handle}" is missing a required Option${slot.slotNum} Value for "${optionName}". Shopify rejects imports with "Each variant must have exactly one option value for each product option".`,
+          rowNumbers: [csvRow],
+          rowIndex,
+          colIndex: slot.valCol,
+          columnName: colName,
+          currentValue: rawVal,
+          handle,
+        });
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 14. NEGATIVE_NUMERIC_VALUE (Variant Price, Compare At Price, Cost per item, Grams)
+  // -------------------------------------------------------------------------
+  const nonNegativeCols = findMatchingHeaderIndices(
+    headers,
+    NON_NEGATIVE_NUMERIC_HEADER_LOWER_SET
+  );
+  for (const colIndex of nonNegativeCols) {
+    const colName = headers[colIndex];
+    const isGramsCol = colName.trim().toLowerCase() === "variant grams";
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const raw = getCell(rows[rowIndex], colIndex);
+      if (raw.trim() === "") continue;
+      const parsed = parseFlexibleNumber(raw);
+      if (parsed.value === null || parsed.value >= 0) continue;
+
+      const csvRow = toCsvRowNumber(rowIndex);
+      issues.push({
+        id: nextId("NEGATIVE_NUMERIC_VALUE"),
+        code: "NEGATIVE_NUMERIC_VALUE",
+        severity: "error",
+        autoFixable: isGramsCol,
+        title: `Negative ${colName} "${raw.trim()}" (row ${csvRow})`,
+        description: isGramsCol
+          ? `Row ${csvRow} has negative Variant Grams "${raw.trim()}". Auto-fix clamps negative weight to "0".`
+          : `Row ${csvRow} has negative ${colName} "${raw.trim()}", which Shopify rejects. Enter a valid non-negative amount (or leave blank for optional fields).`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex,
+        columnName: colName,
+        currentValue: raw,
+        suggestedValue: isGramsCol ? "0" : undefined,
+        handle: rowHandleAt(rowIndex),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 15. IMAGE_POSITION_ISSUE (orphan positions without Image Src + duplicates per Handle)
+  // -------------------------------------------------------------------------
+  const imageSrcCol = findHeaderIndex(headers, "Image Src");
+  const imagePosCol = findHeaderIndex(headers, "Image Position");
+  if (imagePosCol !== -1) {
+    const imagePosColName = headers[imagePosCol];
+
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const row = rows[rowIndex];
+      const rawPos = getCell(row, imagePosCol);
+      if (rawPos.trim() === "") continue;
+      const rawSrc = imageSrcCol !== -1 ? getCell(row, imageSrcCol).trim() : "";
+      if (rawSrc !== "") continue;
+
+      const csvRow = toCsvRowNumber(rowIndex);
+      issues.push({
+        id: nextId("IMAGE_POSITION_ISSUE"),
+        code: "IMAGE_POSITION_ISSUE",
+        severity: "error",
+        autoFixable: true,
+        title: `Orphan Image Position "${rawPos.trim()}" without Image Src (row ${csvRow})`,
+        description: `Row ${csvRow} sets Image Position to "${rawPos.trim()}" while Image Src is blank. Shopify rejects rows with an Image Position but no Image Src. Auto-fix clears Image Position.`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex: imagePosCol,
+        columnName: imagePosColName,
+        currentValue: rawPos,
+        suggestedValue: "",
+        handle: rowHandleAt(rowIndex),
+      });
+    }
+
+    if (handleCol !== -1 && imageSrcCol !== -1) {
+      const dupPosGroups = findDuplicateImagePositions(
+        rows,
+        handleCol,
+        imageSrcCol,
+        imagePosCol
+      );
+      for (const group of dupPosGroups) {
+        const rowNumbers = group.duplicateRowIndices.map(toCsvRowNumber);
+        const dupList = group.duplicatePositions.join(", ");
+        issues.push({
+          id: nextId("IMAGE_POSITION_ISSUE"),
+          code: "IMAGE_POSITION_ISSUE",
+          severity: "error",
+          autoFixable: true,
+          title: `Duplicate Image Position (${dupList}) on "${group.displayHandle}"`,
+          description: `Handle "${group.displayHandle}" repeats Image Position (${dupList}) on CSV rows ${formatRowNumberList(rowNumbers)}. Auto-fix renumbers all ${group.allImageRowIndices.length} image rows sequentially from 1 to ${group.allImageRowIndices.length}.`,
+          rowNumbers,
+          colIndex: imagePosCol,
+          columnName: imagePosColName,
+          currentValue: `Duplicate pos: ${dupList}`,
+          suggestedValue: `Renumber 1–${group.allImageRowIndices.length}`,
+          handle: group.displayHandle,
+        });
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 16. NON_DIRECT_IMAGE_URL (Google Drive / Dropbox viewer links)
+  // -------------------------------------------------------------------------
+  for (const colIndex of imageCols) {
+    const colName = headers[colIndex];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const raw = getCell(rows[rowIndex], colIndex);
+      if (raw.trim() === "") continue;
+      const provider = detectNonDirectImageProvider(raw);
+      if (!provider) continue;
+
+      const csvRow = toCsvRowNumber(rowIndex);
+      issues.push({
+        id: nextId("NON_DIRECT_IMAGE_URL"),
+        code: "NON_DIRECT_IMAGE_URL",
+        severity: "warning",
+        autoFixable: false,
+        title: `Non-direct ${provider} viewer link in ${colName} (row ${csvRow})`,
+        description: `Row ${csvRow} points "${colName}" to a ${provider} share/viewer page instead of a direct image file URL. Shopify Admin cannot fetch HTML viewer links — replace with a direct CDN or raw image URL.`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex,
+        columnName: colName,
+        currentValue: raw,
         handle: rowHandleAt(rowIndex),
       });
     }
@@ -1434,6 +2103,91 @@ export function applyValidatorFixes(
     recordApplied("INVALID_STATUS", statusFixCount);
   }
 
+  // 8a. BLANK_HANDLE: slugify from Title when Handle is empty and Title is populated
+  if (enabledCategories.has("BLANK_HANDLE")) {
+    const handleCol = findHeaderIndex(headers, "Handle");
+    const titleCol = findHeaderIndex(headers, "Title");
+    if (handleCol !== -1 && titleCol !== -1) {
+      let blankHandleFixCount = 0;
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const row = rows[rowIndex];
+        if (row.every((cell) => cell.trim() === "")) continue;
+        if (getCell(row, handleCol).trim() !== "") continue;
+        const rawTitle = getCell(row, titleCol).trim();
+        if (!rawTitle) continue;
+        rows[rowIndex][handleCol] = slugifyHandle(rawTitle);
+        blankHandleFixCount += 1;
+      }
+      recordApplied("BLANK_HANDLE", blankHandleFixCount);
+    }
+  }
+
+  // 8b. DIRTY_HANDLE: slugify non-URL-safe Handles consistently across matching rows
+  if (enabledCategories.has("DIRTY_HANDLE")) {
+    const handleCol = findHeaderIndex(headers, "Handle");
+    if (handleCol !== -1) {
+      const dirtyHandles = buildDirtyHandlePlan(rows, handleCol);
+      let handleFixCount = 0;
+      for (const entry of dirtyHandles) {
+        for (const rowIndex of entry.rowIndices) {
+          rows[rowIndex][handleCol] = entry.targetSlug;
+        }
+        handleFixCount += 1;
+      }
+      recordApplied("DIRTY_HANDLE", handleFixCount);
+    }
+  }
+
+  // 8c. INVALID_FULFILLMENT_OR_BOOLEAN: normalize Variant Fulfillment Service to "manual" and boolean fields to TRUE/FALSE
+  if (enabledCategories.has("INVALID_FULFILLMENT_OR_BOOLEAN")) {
+    let fulfillmentBoolFixCount = 0;
+
+    const fulfillmentCol = findHeaderIndex(headers, "Variant Fulfillment Service");
+    if (fulfillmentCol !== -1) {
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const raw = getCell(rows[rowIndex], fulfillmentCol);
+        if (raw.trim() !== "" && !isValidFulfillmentService(raw)) {
+          rows[rowIndex][fulfillmentCol] = "manual";
+          fulfillmentBoolFixCount += 1;
+        }
+      }
+    }
+
+    for (const boolHeader of BOOLEAN_HEADER_NAMES) {
+      const boolCol = findHeaderIndex(headers, boolHeader);
+      if (boolCol === -1) continue;
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const raw = getCell(rows[rowIndex], boolCol);
+        if (raw.trim() === "" || raw === "TRUE" || raw === "FALSE") continue;
+        const suggestedBool = getAutoFixedShopifyBoolean(raw);
+        if (suggestedBool) {
+          rows[rowIndex][boolCol] = suggestedBool;
+          fulfillmentBoolFixCount += 1;
+        }
+      }
+    }
+
+    recordApplied("INVALID_FULFILLMENT_OR_BOOLEAN", fulfillmentBoolFixCount);
+  }
+
+  // 8d. NEGATIVE_NUMERIC_VALUE: clamp negative Variant Grams to "0" (prices remain manual)
+  if (enabledCategories.has("NEGATIVE_NUMERIC_VALUE")) {
+    const gramsCol = findHeaderIndex(headers, "Variant Grams");
+    if (gramsCol !== -1) {
+      let gramsFixCount = 0;
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const raw = getCell(rows[rowIndex], gramsCol);
+        if (raw.trim() === "") continue;
+        const parsed = parseFlexibleNumber(raw);
+        if (parsed.value !== null && parsed.value < 0) {
+          rows[rowIndex][gramsCol] = "0";
+          gramsFixCount += 1;
+        }
+      }
+      recordApplied("NEGATIVE_NUMERIC_VALUE", gramsFixCount);
+    }
+  }
+
   // 9. NON_CONTIGUOUS_HANDLES: stably regroup rows by Handle if any Handle is split
   if (enabledCategories.has("NON_CONTIGUOUS_HANDLES")) {
     const handleCol = findHeaderIndex(headers, "Handle");
@@ -1443,6 +2197,45 @@ export function applyValidatorFixes(
         rows = regroupRowsByHandle(headers, rows);
         recordApplied("NON_CONTIGUOUS_HANDLES", nonContiguous.length);
       }
+    }
+  }
+
+  // 10. IMAGE_POSITION_ISSUE: clear orphan Image Positions and renumber duplicate positions 1..N per Handle
+  if (enabledCategories.has("IMAGE_POSITION_ISSUE")) {
+    const handleCol = findHeaderIndex(headers, "Handle");
+    const imageSrcCol = findHeaderIndex(headers, "Image Src");
+    const imagePosCol = findHeaderIndex(headers, "Image Position");
+    if (imagePosCol !== -1) {
+      let imagePosFixCount = 0;
+
+      // Clear orphan Image Positions where Image Src is blank
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const rawPos = getCell(rows[rowIndex], imagePosCol).trim();
+        if (!rawPos) continue;
+        const rawSrc = imageSrcCol !== -1 ? getCell(rows[rowIndex], imageSrcCol).trim() : "";
+        if (!rawSrc) {
+          rows[rowIndex][imagePosCol] = "";
+          imagePosFixCount += 1;
+        }
+      }
+
+      // Renumber 1..N on any Handle that has duplicate Image Positions
+      if (handleCol !== -1 && imageSrcCol !== -1) {
+        const dupPosGroups = findDuplicateImagePositions(
+          rows,
+          handleCol,
+          imageSrcCol,
+          imagePosCol
+        );
+        for (const group of dupPosGroups) {
+          group.allImageRowIndices.forEach((rowIndex, idx) => {
+            rows[rowIndex][imagePosCol] = String(idx + 1);
+          });
+          imagePosFixCount += 1;
+        }
+      }
+
+      recordApplied("IMAGE_POSITION_ISSUE", imagePosFixCount);
     }
   }
 

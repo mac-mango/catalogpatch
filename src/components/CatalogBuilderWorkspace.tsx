@@ -316,19 +316,25 @@ export function CatalogBuilderWorkspace({
   }, [result]);
 
   const displayOptionNames = useMemo(() => {
-    const firstParentRow = result?.rows.find((_, idx) => result.rowMeta[idx]?.isParentRow);
-    const opt1 =
-      mapping.defaults.option1Name.trim() ||
-      (firstParentRow && opt1NameColIndex >= 0 ? firstParentRow[opt1NameColIndex] : "") ||
-      "";
-    const opt2 =
-      mapping.defaults.option2Name.trim() ||
-      (firstParentRow && opt2NameColIndex >= 0 ? firstParentRow[opt2NameColIndex] : "") ||
-      "";
-    const opt3 =
-      mapping.defaults.option3Name.trim() ||
-      (firstParentRow && opt3NameColIndex >= 0 ? firstParentRow[opt3NameColIndex] : "") ||
-      "";
+    const parentRows =
+      result?.rows.filter((_, idx) => result.rowMeta[idx]?.isParentRow) ?? [];
+    const pickParentName = (colIdx: number, fallback: string): string => {
+      if (colIdx >= 0) {
+        const nonDefault = parentRows.find((r) => {
+          const v = (r[colIdx] ?? "").trim();
+          return v !== "" && v !== "Title";
+        });
+        if (nonDefault) return nonDefault[colIdx].trim();
+        const firstNonEmpty = parentRows.find(
+          (r) => (r[colIdx] ?? "").trim() !== ""
+        );
+        if (firstNonEmpty) return firstNonEmpty[colIdx].trim();
+      }
+      return fallback.trim();
+    };
+    const opt1 = pickParentName(opt1NameColIndex, mapping.defaults.option1Name);
+    const opt2 = pickParentName(opt2NameColIndex, mapping.defaults.option2Name);
+    const opt3 = pickParentName(opt3NameColIndex, mapping.defaults.option3Name);
     return { opt1, opt2, opt3 };
   }, [
     result,
@@ -388,7 +394,13 @@ export function CatalogBuilderWorkspace({
   const exportBaseName = sheet ? buildExportBaseName(sheet.fileName) : "skupatch-catalog";
 
   const handleDownloadSingleCsv = () => {
-    if (!result || result.variantRowCount === 0) return;
+    if (
+      !result ||
+      result.variantRowCount === 0 ||
+      result.duplicateIssues.length > 0
+    ) {
+      return;
+    }
     const fileName = `${exportBaseName}-shopify-import.csv`;
     downloadCsvFile(result.csv, fileName);
     onNotify(
@@ -397,6 +409,7 @@ export function CatalogBuilderWorkspace({
   };
 
   const handleDownloadChunk = (chunk: CatalogChunk) => {
+    if (!result || result.duplicateIssues.length > 0) return;
     const fileName = `${exportBaseName}-day-${chunk.dayNumber}.csv`;
     downloadCsvFile(chunk.csv, fileName);
     onNotify(
@@ -405,7 +418,13 @@ export function CatalogBuilderWorkspace({
   };
 
   const handleDownloadAllChunks = () => {
-    if (!result || result.chunks.length === 0) return;
+    if (
+      !result ||
+      result.chunks.length === 0 ||
+      result.duplicateIssues.length > 0
+    ) {
+      return;
+    }
     result.chunks.forEach((chunk, idx) => {
       const fileName = `${exportBaseName}-day-${chunk.dayNumber}.csv`;
       if (idx === 0) {
@@ -635,7 +654,7 @@ export function CatalogBuilderWorkspace({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="space-y-1">
                   <label
                     htmlFor="builder-default-option1-name"
@@ -778,6 +797,25 @@ export function CatalogBuilderWorkspace({
                     <option value="TRUE">TRUE</option>
                     <option value="FALSE">FALSE</option>
                   </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="builder-default-vendor"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    Default Vendor
+                  </label>
+                  <input
+                    id="builder-default-vendor"
+                    type="text"
+                    value={mapping.defaults.vendor ?? ""}
+                    onChange={(e) =>
+                      handleDefaultChange("vendor", e.target.value)
+                    }
+                    placeholder="Blank (optional)"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                  />
                 </div>
               </div>
             </div>
@@ -966,20 +1004,39 @@ export function CatalogBuilderWorkspace({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {result.duplicateIssues.length > 0 ? (
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-800">
+                      <AlertTriangle className="h-3.5 w-3.5 text-rose-600 shrink-0" />
+                      Fix {result.duplicateIssues.length} duplicate{" "}
+                      {result.duplicateIssues.length === 1 ? "option" : "options"}{" "}
+                      below first
+                    </span>
+                  ) : null}
                   <button
                     id="builder-download-chunks-btn"
                     type="button"
+                    disabled={result.duplicateIssues.length > 0}
+                    title={
+                      result.duplicateIssues.length > 0
+                        ? "Resolve all duplicate option combinations below before downloading"
+                        : undefined
+                    }
                     onClick={handleDownloadAllChunks}
-                    className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-amber-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-600 focus-visible:ring-offset-2 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-600 focus-visible:ring-offset-2 transition-colors cursor-pointer"
                   >
                     <Download className="h-4 w-4 shrink-0" />
                     Download Split Chunks (Day 1, Day 2...)
                   </button>
                   <button
                     type="button"
+                    disabled={result.duplicateIssues.length > 0}
                     onClick={handleDownloadSingleCsv}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3 py-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100/60 transition-colors cursor-pointer"
-                    title="For Shopify Plus stores without the 1,000-variant daily CSV cap"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3 py-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100/60 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                    title={
+                      result.duplicateIssues.length > 0
+                        ? "Resolve all duplicate option combinations below before downloading"
+                        : "For Shopify Plus stores without the 1,000-variant daily CSV cap"
+                    }
                   >
                     <FileDown className="h-3.5 w-3.5" />
                     Unsplit CSV (Plus)
@@ -995,8 +1052,14 @@ export function CatalogBuilderWorkspace({
                   <button
                     key={chunk.dayNumber}
                     type="button"
+                    disabled={result.duplicateIssues.length > 0}
+                    title={
+                      result.duplicateIssues.length > 0
+                        ? "Resolve all duplicate option combinations below before downloading"
+                        : undefined
+                    }
                     onClick={() => handleDownloadChunk(chunk)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100 hover:border-amber-400 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100 hover:border-amber-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5 text-amber-700 shrink-0" />
                     <span className="font-semibold">{chunk.label}</span>
@@ -1057,7 +1120,15 @@ export function CatalogBuilderWorkspace({
                   <button
                     id="builder-download-csv-btn"
                     type="button"
-                    disabled={result.variantRowCount === 0}
+                    disabled={
+                      result.variantRowCount === 0 ||
+                      result.duplicateIssues.length > 0
+                    }
+                    title={
+                      result.duplicateIssues.length > 0
+                        ? "Resolve all duplicate option combinations below before downloading"
+                        : undefined
+                    }
                     onClick={handleDownloadSingleCsv}
                     className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2 transition-colors cursor-pointer"
                   >

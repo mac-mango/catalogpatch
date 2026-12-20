@@ -90,6 +90,7 @@ export interface PatchDiffRow {
   stockChanged: boolean;
   droppedToZero: boolean;
   hasManualOverride: boolean;
+  hasInvertedCompareAt: boolean;
   status: DiffStatus;
   cleanedNotes: string[];
 }
@@ -119,6 +120,7 @@ export interface PatchDiffSummary {
   unmatchedStoreSkus: number;
   totalChangedRows: number;
   cleanedValuesCount: number;
+  invertedCompareAtCount: number;
   duplicateSupplierSkus: string[];
 }
 
@@ -133,6 +135,7 @@ export interface PatchDiffResult {
     compareAtCol: string;
     qtyCol: string;
     costCol: string;
+    willAppendCostCol: boolean;
   };
 }
 
@@ -582,6 +585,7 @@ export function runPatchDiff(
   );
   const supQtyIdx = resolveHeaderIndex(supplierHeaders, mapping.supplierQtyCol);
   const supCostIdx = resolveHeaderIndex(supplierHeaders, mapping.supplierCostCol);
+  const willAppendCostCol = costIdx === -1 && supCostIdx >= 0;
   const supTitleCol = findMatchingHeader(
     supplierHeaders,
     ["Item Name", "Product Title", "Title", "Product Name", "Name", "Description"],
@@ -643,6 +647,7 @@ export function runPatchDiff(
   let unmatchedStoreSkus = 0;
   let totalChangedRows = 0;
   let cleanedValuesCount = 0;
+  let invertedCompareAtCount = 0;
 
   for (let rowIndex = 0; rowIndex < storeSheet.rows.length; rowIndex++) {
     const row = storeSheet.rows[rowIndex];
@@ -913,7 +918,19 @@ export function runPatchDiff(
     const compareAtChanged =
       compareAtIdx >= 0 && areNumericStringsDifferent(oldCompareAt, newCompareAt);
     const costChanged =
-      costIdx >= 0 && areNumericStringsDifferent(oldCost, newCost);
+      (costIdx >= 0 || willAppendCostCol) &&
+      areNumericStringsDifferent(oldCost, newCost);
+
+    // Non-blocking warning when patched Compare-at Price is lower than Variant Price
+    const effectiveCompareAtNum =
+      compareAtIdx >= 0 ? parseFlexibleNumber(newCompareAt).value : null;
+    const effectivePriceNum = newPriceNum ?? oldPriceNum;
+    const hasInvertedCompareAt =
+      effectiveCompareAtNum !== null &&
+      effectivePriceNum !== null &&
+      effectiveCompareAtNum > 0 &&
+      effectivePriceNum > 0 &&
+      effectiveCompareAtNum < effectivePriceNum - 0.004;
 
     // Determine row DiffStatus
     let status: DiffStatus;
@@ -942,6 +959,7 @@ export function runPatchDiff(
     }
     if (stockChanged) stockChangedCount++;
     if (droppedToZero) droppedToZeroCount++;
+    if (hasInvertedCompareAt) invertedCompareAtCount++;
     if (priceChanged || stockChanged || compareAtChanged || costChanged) {
       totalChangedRows++;
     }
@@ -971,6 +989,7 @@ export function runPatchDiff(
       stockChanged,
       droppedToZero,
       hasManualOverride,
+      hasInvertedCompareAt,
       status,
       cleanedNotes,
     });
@@ -1083,11 +1102,15 @@ export function runPatchDiff(
       unmatchedStoreSkus,
       totalChangedRows,
       cleanedValuesCount,
+      invertedCompareAtCount,
       duplicateSupplierSkus,
     },
     mapping: { ...mapping },
     rules: { ...rules },
-    targetColumns,
+    targetColumns: {
+      ...targetColumns,
+      willAppendCostCol,
+    },
   };
 }
 
@@ -1171,7 +1194,17 @@ export function buildSafePatchedSheet(
     diffResult.targetColumns.compareAtCol
   );
   const qtyIdx = resolveHeaderIndex(headers, diffResult.targetColumns.qtyCol);
-  const costIdx = resolveHeaderIndex(headers, diffResult.targetColumns.costCol);
+  let costIdx = resolveHeaderIndex(headers, diffResult.targetColumns.costCol);
+
+  const shouldAppendCostCol =
+    costIdx === -1 && Boolean(diffResult.targetColumns.willAppendCostCol);
+  if (shouldAppendCostCol) {
+    headers.push("Cost per item");
+    costIdx = headers.length - 1;
+    for (let r = 0; r < rows.length; r++) {
+      rows[r].push("");
+    }
+  }
 
   const canWrite = (colIdx: number): boolean =>
     colIdx >= 0 && colIdx < headers.length && !lockedIndices.has(colIdx);
@@ -1271,6 +1304,11 @@ export function verifySafetyInvariants(
   patched: ParsedSheet,
   options?: SafePatchExportOptions
 ): { safe: boolean; checks: { label: string; passed: boolean }[] } {
+  const appendedCostCol =
+    findHeaderIndex(original.headers, "Cost per item") === -1 &&
+    patched.headers.length > 0 &&
+    patched.headers[patched.headers.length - 1] === "Cost per item";
+
   if (options?.stripImageColumns) {
     const expectedKeptColIndices: number[] = [];
     let strippedColCount = 0;
@@ -1285,6 +1323,9 @@ export function verifySafetyInvariants(
     const expectedHeaders = expectedKeptColIndices.map(
       (c) => original.headers[c]
     );
+    if (appendedCostCol) {
+      expectedHeaders.push("Cost per item");
+    }
     const expectedKeptRowIndices: number[] = [];
     for (let r = 0; r < original.rows.length; r++) {
       if (!isStoreRowImageOnly(original.headers, original.rows[r])) {
@@ -1360,6 +1401,12 @@ export function verifySafetyInvariants(
         passed: noBlankImageRows,
       },
     ];
+    if (appendedCostCol) {
+      checks.push({
+        label: 'Appended "Cost per item" column cleanly',
+        passed: nonImageHeadersEqual,
+      });
+    }
 
     return {
       safe: checks.every((c) => c.passed),
@@ -1367,10 +1414,13 @@ export function verifySafetyInvariants(
     };
   }
 
+  const expectedFullHeaders = appendedCostCol
+    ? [...original.headers, "Cost per item"]
+    : original.headers;
   const rowCountEqual = original.rows.length === patched.rows.length;
   const headersEqual =
-    original.headers.length === patched.headers.length &&
-    original.headers.every((h, idx) => h === patched.headers[idx]);
+    expectedFullHeaders.length === patched.headers.length &&
+    expectedFullHeaders.every((h, idx) => h === patched.headers[idx]);
 
   const checkColumnsEqual = (columnNames: readonly string[]): boolean => {
     if (!rowCountEqual || !headersEqual) return false;
@@ -1424,9 +1474,13 @@ export function verifySafetyInvariants(
         priceIdx >= 0 ? origRow[priceIdx] ?? "" : ""
       );
       if (isImgOnly) {
+        const expectedLen = appendedCostCol
+          ? origRow.length + 1
+          : origRow.length;
         if (
-          origRow.length !== patchedRow.length ||
-          origRow.some((cell, c) => cell !== patchedRow[c])
+          patchedRow.length !== expectedLen ||
+          origRow.some((cell, c) => cell !== patchedRow[c]) ||
+          (appendedCostCol && (patchedRow[origRow.length] ?? "") !== "")
         ) {
           imageOnlyRowsUntouched = false;
           break;
@@ -1441,7 +1495,9 @@ export function verifySafetyInvariants(
       passed: rowCountEqual,
     },
     {
-      label: "Header order & column structure identical",
+      label: appendedCostCol
+        ? 'Header order preserved + appended "Cost per item" column'
+        : "Header order & column structure identical",
       passed: headersEqual,
     },
     {

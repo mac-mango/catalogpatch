@@ -71,6 +71,12 @@ const PREFLIGHT_CHECKS_PREVIEW: readonly PreflightCheckPreview[] = [
     mode: "Auto-Fix",
   },
   {
+    code: "DIRTY_HANDLE",
+    label: "Non-URL-Safe Handles",
+    summary: "Slugifies Handles with spaces, uppercase, accents, or symbols while preserving multi-row grouping.",
+    mode: "Auto-Fix",
+  },
+  {
     code: "SCIENTIFIC_NOTATION_BARCODE",
     label: "Scientific Notation Barcodes",
     summary: "Flags Excel-corrupted UPC/EAN barcodes (e.g. 8.01E+12) for inline manual repair.",
@@ -115,7 +121,7 @@ const PREFLIGHT_CHECKS_PREVIEW: readonly PreflightCheckPreview[] = [
   {
     code: "MALFORMED_IMAGE_URL",
     label: "Malformed Image URLs",
-    summary: "Prepends https:// to bare or protocol-relative URLs and flags invalid image paths.",
+    summary: "Trims whitespace, prepends https:// to bare or protocol-relative URLs, and flags invalid image paths.",
     mode: "Hybrid",
   },
   {
@@ -124,19 +130,62 @@ const PREFLIGHT_CHECKS_PREVIEW: readonly PreflightCheckPreview[] = [
     summary: "Normalizes uppercase/alias statuses (Active, published) to active/draft/archived and flags unknown values.",
     mode: "Hybrid",
   },
+  {
+    code: "INVALID_FULFILLMENT_OR_BOOLEAN",
+    label: "Fulfillment Service & Booleans",
+    summary: "Auto-fixes invalid fulfillment services to manual and yes/no/1/0 booleans to TRUE or FALSE.",
+    mode: "Hybrid",
+  },
+  {
+    code: "BLANK_HANDLE",
+    label: "Blank Handles",
+    summary: "Flags rows with empty Handles; auto-slugifies from Title in 1 click or allows manual entry.",
+    mode: "Hybrid",
+  },
+  {
+    code: "MISSING_OPTION_VALUE",
+    label: "Missing Option Values",
+    summary: "Flags active variants missing a required Option1/2/3 Value defined on the product parent row.",
+    mode: "Manual Review",
+  },
+  {
+    code: "NEGATIVE_NUMERIC_VALUE",
+    label: "Negative Prices & Weights",
+    summary: "Catches negative Price, Compare-at, Cost, or Grams values before Shopify rejects the import.",
+    mode: "Hybrid",
+  },
+  {
+    code: "IMAGE_POSITION_ISSUE",
+    label: "Orphan & Duplicate Image Positions",
+    summary: "Clears orphan Image Positions with blank Image Src and renumbers duplicate positions 1..N.",
+    mode: "Auto-Fix",
+  },
+  {
+    code: "NON_DIRECT_IMAGE_URL",
+    label: "Non-Direct Image Links",
+    summary: "Warns on Google Drive or Dropbox viewer links in Image Src that Shopify cannot fetch directly.",
+    mode: "Manual Review",
+  },
 ] as const;
 
 const CATEGORY_LABELS: Readonly<Record<ValidationIssueCode, string>> = {
   NON_CONTIGUOUS_HANDLES: "Non-Contiguous Handles",
+  BLANK_HANDLE: "Blank Handles",
+  DIRTY_HANDLE: "Non-URL-Safe Handles",
   SCIENTIFIC_NOTATION_BARCODE: "Scientific Notation Barcodes",
   SMART_QUOTES: "Curly / Smart Quotes",
   EUROPEAN_DECIMAL_COMMA: "Price & Number Formatting",
+  NEGATIVE_NUMERIC_VALUE: "Negative Prices & Weights",
   INVALID_INVENTORY_POLICY: "Invalid Inventory Policy",
   BLANK_INVENTORY_QTY: "Invalid / Blank Inventory Qty",
+  MISSING_OPTION_VALUE: "Missing Option Values",
   DUPLICATE_OPTION_COMBO: "Duplicate Option Combinations",
   HEADER_ISSUE: "Header Formatting & Schema",
   MALFORMED_IMAGE_URL: "Malformed Image URLs",
+  NON_DIRECT_IMAGE_URL: "Non-Direct Image Links",
+  IMAGE_POSITION_ISSUE: "Orphan & Duplicate Image Positions",
   INVALID_STATUS: "Invalid Product Status",
+  INVALID_FULFILLMENT_OR_BOOLEAN: "Fulfillment Service & Booleans",
 };
 
 function pluralize(count: number, singular: string, plural: string): string {
@@ -192,12 +241,25 @@ function getManualInputPlaceholder(issue: ValidationIssue): string {
       return "Enter full barcode digits";
     case "DUPLICATE_OPTION_COMBO":
       return "Enter unique option value";
+    case "MISSING_OPTION_VALUE":
+      return "Enter required option value";
+    case "BLANK_HANDLE":
+      return "lowercase-product-handle";
+    case "NEGATIVE_NUMERIC_VALUE":
+      return "Enter non-negative number (e.g. 29.95)";
     case "MALFORMED_IMAGE_URL":
+    case "NON_DIRECT_IMAGE_URL":
       return "https://cdn.example.com/image.jpg";
     case "BLANK_INVENTORY_QTY":
       return "Enter integer stock (e.g. 0)";
     case "INVALID_STATUS":
       return "active, draft, or archived";
+    case "INVALID_FULFILLMENT_OR_BOOLEAN":
+      return issue.columnName === "Variant Fulfillment Service"
+        ? "manual"
+        : "TRUE or FALSE";
+    case "DIRTY_HANDLE":
+      return "lowercase-url-handle";
     case "HEADER_ISSUE":
       return issue.suggestedValue
         ? `Suggested: ${issue.suggestedValue}`
@@ -439,6 +501,102 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
         `Regrouped rows by Handle — resolved ${pluralize(fixedDelta, "non-contiguous Handle issue", "non-contiguous Handle issues")}.`
       );
       return;
+    }
+
+    // 1b. Multi-row Handle slugification fix (preserves grouping across all matching rows)
+    if (
+      issue.code === "DIRTY_HANDLE" &&
+      issue.colIndex !== undefined &&
+      issue.suggestedValue !== undefined
+    ) {
+      const targetColIndex = issue.colIndex;
+      const targetSlug = issue.suggestedValue;
+      const cellEdits = issue.rowNumbers
+        .map((csvRow) => csvRow - 2)
+        .filter((rowIdx) => rowIdx >= 0 && rowIdx < workingSheet.rows.length)
+        .map((rowIndex) => ({
+          rowIndex,
+          colIndex: targetColIndex,
+          value: targetSlug,
+        }));
+
+      const result = applyValidatorFixes(workingSheet, {
+        categories: [],
+        cellEdits,
+      });
+      const fixedDelta = Math.max(1, result.fixedIssueCount);
+      setWorkingSheet(result.fixedSheet);
+      setHasModifiedSheet(true);
+      setCumulativeFixedCount((prev) => prev + fixedDelta);
+      setIsFixSummaryExpanded(true);
+      setFixLog((prev) => [
+        ...prev,
+        {
+          id: `auto-one-${prev.length + 1}-${issue.code}`,
+          kind: "auto",
+          code: issue.code,
+          label: CATEGORY_LABELS[issue.code],
+          count: fixedDelta,
+          detail: `Slugified Handle "${formatDisplayValue(issue.currentValue)}" → "${targetSlug}" across ${pluralize(cellEdits.length, "row", "rows")}`,
+        },
+      ]);
+      onNotify(
+        `Slugified Handle "${formatDisplayValue(issue.currentValue)}" to "${targetSlug}" across ${pluralize(cellEdits.length, "row", "rows")}.`
+      );
+      return;
+    }
+
+    // 1c. Per-Handle duplicate Image Position renumbering (1..N)
+    if (
+      issue.code === "IMAGE_POSITION_ISSUE" &&
+      issue.rowIndex === undefined &&
+      issue.colIndex !== undefined &&
+      issue.handle
+    ) {
+      const targetHandleKey = issue.handle.trim().toLowerCase();
+      const handleCol = findHeaderIndex(workingSheet.headers, "Handle");
+      const imageSrcCol = findHeaderIndex(workingSheet.headers, "Image Src");
+      const imagePosCol = issue.colIndex;
+
+      if (handleCol !== -1 && imageSrcCol !== -1) {
+        const matchingRows: number[] = [];
+        for (let r = 0; r < workingSheet.rows.length; r++) {
+          const h = (workingSheet.rows[r][handleCol] ?? "").trim().toLowerCase();
+          const src = (workingSheet.rows[r][imageSrcCol] ?? "").trim();
+          if (h === targetHandleKey && src !== "") {
+            matchingRows.push(r);
+          }
+        }
+        const cellEdits = matchingRows.map((rowIndex, idx) => ({
+          rowIndex,
+          colIndex: imagePosCol,
+          value: String(idx + 1),
+        }));
+        const result = applyValidatorFixes(workingSheet, {
+          categories: [],
+          cellEdits,
+        });
+        const fixedDelta = Math.max(1, result.fixedIssueCount);
+        setWorkingSheet(result.fixedSheet);
+        setHasModifiedSheet(true);
+        setCumulativeFixedCount((prev) => prev + fixedDelta);
+        setIsFixSummaryExpanded(true);
+        setFixLog((prev) => [
+          ...prev,
+          {
+            id: `auto-one-${prev.length + 1}-${issue.code}`,
+            kind: "auto",
+            code: issue.code,
+            label: CATEGORY_LABELS[issue.code],
+            count: fixedDelta,
+            detail: `Renumbered ${pluralize(cellEdits.length, "image row", "image rows")} sequentially (1–${cellEdits.length}) on "${issue.handle}"`,
+          },
+        ]);
+        onNotify(
+          `Renumbered Image Positions 1–${cellEdits.length} on Handle "${issue.handle}".`
+        );
+        return;
+      }
     }
 
     // 2. Header-level auto-fix (whitespace or smart quotes in header, or legacy Compare-at Price)
@@ -797,7 +955,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
             id="validator-upload"
             badge="Pre-Flight Audit"
             label="Upload Shopify Product CSV"
-            sublabel="Drop any Shopify product export or Excel-edited CSV to run all 10 pre-flight checks locally in your browser."
+            sublabel="Drop any Shopify product export or Excel-edited CSV to run all 17 pre-flight checks locally in your browser."
             accept=".csv,text/csv"
             acceptHint=".csv (UTF-8)"
             sheet={workingSheet}
@@ -807,13 +965,13 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
         </div>
       </section>
 
-      {/* Empty State: 10 Pre-Flight Checks Preview */}
+      {/* Empty State: 17 Pre-Flight Checks Preview */}
       {!workingSheet || !report ? (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                10 Automated Shopify Import Pre-Flight Checks
+                17 Automated Shopify Import Pre-Flight Checks
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
                 Upload a Shopify CSV above or load the broken Excel-edited sample

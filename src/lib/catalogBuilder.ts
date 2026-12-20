@@ -21,6 +21,7 @@ export interface CatalogBuilderDefaults {
   requiresShipping: string;
   taxable: string;
   status: "active" | "draft" | "archived";
+  vendor?: string;
   option1Name: string;
   option2Name: string;
   option3Name: string;
@@ -93,6 +94,7 @@ export const DEFAULT_BUILDER_DEFAULTS: CatalogBuilderDefaults = {
   requiresShipping: "TRUE",
   taxable: "TRUE",
   status: "active",
+  vendor: "",
   option1Name: "",
   option2Name: "",
   option3Name: "",
@@ -121,8 +123,27 @@ const FIELD_CANDIDATES: ReadonlyArray<
     ["Body (HTML)", "Description", "Short description", "HTML Description"],
   ],
   ["Vendor", ["Vendor", "Brand", "Manufacturer", "Supplier"]],
-  ["Product Category", ["Product Category", "Category", "Categories"]],
-  ["Type", ["Type", "Product Type", "Subcategory"]],
+  [
+    "Product Category",
+    [
+      "Product Category",
+      "Shopify Product Category",
+      "Standardized Product Type",
+      "Google Shopping / Google Product Category",
+    ],
+  ],
+  [
+    "Type",
+    [
+      "Type",
+      "Product Type",
+      "Category",
+      "Categories",
+      "Product Categories",
+      "Subcategory",
+      "Department",
+    ],
+  ],
   ["Tags", ["Tags", "Tag"]],
   ["Published", ["Published"]],
   ["Option1 Name", ["Option1 Name", "Attribute 1 name"]],
@@ -350,6 +371,21 @@ export function autoDetectBuilderMapping(
 function cleanText(raw: string): string {
   if (!raw) return "";
   return replaceSmartQuotes(raw).value.trim();
+}
+
+/**
+ * Strip full <script>...</script> and <style>...</style> blocks (including
+ * their inner code/text and unclosed trailing tags) from Body (HTML) so script
+ * or CSS bodies never leak into Shopify product descriptions.
+ */
+export function sanitizeBodyHtml(raw: string): string {
+  if (!raw) return "";
+  return replaceSmartQuotes(raw)
+    .value.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
+    .replace(/<script\b[^>]*>[\s\S]*$/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*$/gi, "")
+    .trim();
 }
 
 function getCell(row: string[], colIdx: number): string {
@@ -731,8 +767,19 @@ export function buildShopifyCatalog(
     usedHandles.add(handle);
 
     const productTitle = rawTitle || group.rawGroupKey || handle;
-    const bodyHtml = getFirstNonEmptyInGroup(entries, idxBody);
-    const vendor = getFirstNonEmptyInGroup(entries, idxVendor);
+    let bodyHtml = "";
+    if (idxBody >= 0) {
+      for (const entry of entries) {
+        const sanitized = sanitizeBodyHtml(getCell(entry.row, idxBody));
+        if (sanitized !== "") {
+          bodyHtml = sanitized;
+          break;
+        }
+      }
+    }
+    const vendor =
+      getFirstNonEmptyInGroup(entries, idxVendor) ||
+      cleanText(mapping.defaults.vendor ?? "");
     const productCategory = getFirstNonEmptyInGroup(entries, idxCategory);
     const productType = getFirstNonEmptyInGroup(entries, idxType);
     const tags = getFirstNonEmptyInGroup(entries, idxTags);
@@ -745,15 +792,59 @@ export function buildShopifyCatalog(
       mapping.defaults.status
     );
 
-    // Pre-compute option values (with overrides applied BEFORE duplicate detection).
+    // Pre-compute raw option values and names, then compact blank Option slots
+    // left-to-right per product so Shopify never receives an empty Option1 with
+    // populated Option2/Option3 (or empty Option2 with populated Option3).
     const groupStartOutputIdx = outputRows.length;
+    const rawOptNames: [string, string, string] = [
+      getFirstNonEmptyInGroup(entries, idxOpt1Name) ||
+        cleanText(mapping.defaults.option1Name),
+      getFirstNonEmptyInGroup(entries, idxOpt2Name) ||
+        cleanText(mapping.defaults.option2Name),
+      getFirstNonEmptyInGroup(entries, idxOpt3Name) ||
+        cleanText(mapping.defaults.option3Name),
+    ];
+
+    const rawSlotsByEntry = entries.map((entry) => [
+      cleanText(getCell(entry.row, idxOpt1Val)),
+      cleanText(getCell(entry.row, idxOpt2Val)),
+      cleanText(getCell(entry.row, idxOpt3Val)),
+    ]);
+
+    const activeRawSlotIndices = [0, 1, 2].filter((slotIdx) =>
+      rawSlotsByEntry.some((vals) => vals[slotIdx] !== "")
+    );
+
+    const compactedInitialNames: [string, string, string] =
+      activeRawSlotIndices.length > 0
+        ? [
+            rawOptNames[activeRawSlotIndices[0]] ?? "",
+            activeRawSlotIndices[1] !== undefined
+              ? (rawOptNames[activeRawSlotIndices[1]] ?? "")
+              : "",
+            activeRawSlotIndices[2] !== undefined
+              ? (rawOptNames[activeRawSlotIndices[2]] ?? "")
+              : "",
+          ]
+        : [...rawOptNames];
+
     const preparedVariants = entries.map((entry, idxInGroup) => {
       const outputRowIndex = groupStartOutputIdx + idxInGroup;
       const override = optionOverrides?.[outputRowIndex];
+      const rawVals = rawSlotsByEntry[idxInGroup];
 
-      let opt1Val = cleanText(getCell(entry.row, idxOpt1Val));
-      let opt2Val = cleanText(getCell(entry.row, idxOpt2Val));
-      let opt3Val = cleanText(getCell(entry.row, idxOpt3Val));
+      let opt1Val =
+        activeRawSlotIndices[0] !== undefined
+          ? rawVals[activeRawSlotIndices[0]]
+          : "";
+      let opt2Val =
+        activeRawSlotIndices[1] !== undefined
+          ? rawVals[activeRawSlotIndices[1]]
+          : "";
+      let opt3Val =
+        activeRawSlotIndices[2] !== undefined
+          ? rawVals[activeRawSlotIndices[2]]
+          : "";
 
       if (override?.option1Value !== undefined) {
         opt1Val = cleanText(override.option1Value);
@@ -775,19 +866,57 @@ export function buildShopifyCatalog(
       };
     });
 
+    // Re-compact left-to-right if inline overrides emptied an earlier slot while a later slot still has values.
+    const activeFinalSlotIndices = [0, 1, 2].filter((slotIdx) =>
+      preparedVariants.some((v) => {
+        const val =
+          slotIdx === 0 ? v.opt1Val : slotIdx === 1 ? v.opt2Val : v.opt3Val;
+        return val !== "";
+      })
+    );
+
+    let resolvedOpt1Name = compactedInitialNames[0];
+    let resolvedOpt2Name = compactedInitialNames[1];
+    let resolvedOpt3Name = compactedInitialNames[2];
+
+    const needsPostOverrideCompaction =
+      activeFinalSlotIndices.length > 0 &&
+      activeFinalSlotIndices.some((slotIdx, pos) => slotIdx !== pos);
+
+    if (needsPostOverrideCompaction) {
+      const nextNames: [string, string, string] = [
+        compactedInitialNames[activeFinalSlotIndices[0]] ?? "",
+        activeFinalSlotIndices[1] !== undefined
+          ? (compactedInitialNames[activeFinalSlotIndices[1]] ?? "")
+          : "",
+        activeFinalSlotIndices[2] !== undefined
+          ? (compactedInitialNames[activeFinalSlotIndices[2]] ?? "")
+          : "",
+      ];
+      resolvedOpt1Name = nextNames[0];
+      resolvedOpt2Name = nextNames[1];
+      resolvedOpt3Name = nextNames[2];
+
+      for (const variant of preparedVariants) {
+        const cur = [variant.opt1Val, variant.opt2Val, variant.opt3Val];
+        variant.opt1Val =
+          activeFinalSlotIndices[0] !== undefined
+            ? cur[activeFinalSlotIndices[0]]
+            : "";
+        variant.opt2Val =
+          activeFinalSlotIndices[1] !== undefined
+            ? cur[activeFinalSlotIndices[1]]
+            : "";
+        variant.opt3Val =
+          activeFinalSlotIndices[2] !== undefined
+            ? cur[activeFinalSlotIndices[2]]
+            : "";
+      }
+    }
+
     const hasOpt1Val = preparedVariants.some((v) => v.opt1Val !== "");
     const hasOpt2Val = preparedVariants.some((v) => v.opt2Val !== "");
     const hasOpt3Val = preparedVariants.some((v) => v.opt3Val !== "");
-
-    const resolvedOpt1Name =
-      getFirstNonEmptyInGroup(entries, idxOpt1Name) ||
-      cleanText(mapping.defaults.option1Name);
-    const resolvedOpt2Name =
-      getFirstNonEmptyInGroup(entries, idxOpt2Name) ||
-      cleanText(mapping.defaults.option2Name);
-    const resolvedOpt3Name =
-      getFirstNonEmptyInGroup(entries, idxOpt3Name) ||
-      cleanText(mapping.defaults.option3Name);
 
     let parentOpt1Name = "";
     let parentOpt2Name = "";

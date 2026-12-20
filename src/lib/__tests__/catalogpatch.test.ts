@@ -952,7 +952,7 @@ describe("Mode 2: Variant-Safe New Catalog Builder Invariants", () => {
     const parsedCatalog = parseCsvString(result.csv, "built-catalog.csv");
     const validation = auditShopifyCsv(parsedCatalog);
     expect(validation.summary.readyForShopify).toBe(true);
-    expect(validation.summary.passedCategories).toBe(10);
+    expect(validation.summary.passedCategories).toBe(17);
   });
 
   it("detects duplicate (Color, Size) option combinations within a Handle and clears them via optionOverrides", () => {
@@ -1159,7 +1159,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const report = auditShopifyCsv(brokenSheet);
 
     expect(report.summary.totalRows).toBe(8);
-    expect(report.summary.totalCategories).toBe(10);
+    expect(report.summary.totalCategories).toBe(17);
     expect(report.summary.readyForShopify).toBe(false);
 
     const detectedCodes = new Set(report.issues.map((issue) => issue.code));
@@ -1194,7 +1194,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     expect(issuesOf("BLANK_INVENTORY_QTY")).toHaveLength(0);
     expect(issuesOf("HEADER_ISSUE")).toHaveLength(0);
     expect(issuesOf("MALFORMED_IMAGE_URL")).toHaveLength(0);
-    expect(report.summary.passedCategories).toBe(4);
+    expect(report.summary.passedCategories).toBe(11);
   });
 
   it("auto-fixes the 4 fixable categories (with parent row Title first on regrouping) and reaches 9/9 readyForShopify after inline cellEdits for the 2 manual issues", () => {
@@ -1271,7 +1271,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const finalResult = applyValidatorFixes(fixedSheet, { cellEdits: step2Edits });
 
     expect(finalResult.afterReport.summary.readyForShopify).toBe(true);
-    expect(finalResult.afterReport.summary.passedCategories).toBe(10);
+    expect(finalResult.afterReport.summary.passedCategories).toBe(17);
     expect(finalResult.afterReport.summary.totalIssues).toBe(0);
     expect(finalResult.afterReport.summary.errorCount).toBe(0);
     expect(finalResult.remainingManualCount).toBe(0);
@@ -1280,7 +1280,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const reparsedClean = parseCsvString(finalResult.fixedCsv, "clean-shopify.csv");
     const roundTripAudit = auditShopifyCsv(reparsedClean);
     expect(roundTripAudit.summary.readyForShopify).toBe(true);
-    expect(roundTripAudit.summary.passedCategories).toBe(10);
+    expect(roundTripAudit.summary.passedCategories).toBe(17);
 
     // Step 2b: Also verify single-pass applyValidatorFixes(brokenSheet, { cellEdits }) works before regrouping
     const beforeBarcode = autoFixResult.beforeReport.issues.find(
@@ -1304,7 +1304,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
       ],
     });
     expect(oneShotResult.afterReport.summary.readyForShopify).toBe(true);
-    expect(oneShotResult.afterReport.summary.passedCategories).toBe(10);
+    expect(oneShotResult.afterReport.summary.passedCategories).toBe(17);
   });
 
   it("places parent row with Title first even when a child variant row appeared earlier in a non-contiguous Handle", () => {
@@ -1319,7 +1319,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const result = applyValidatorFixes(sheet);
 
     expect(result.afterReport.summary.readyForShopify).toBe(true);
-    expect(result.afterReport.summary.passedCategories).toBe(10);
+    expect(result.afterReport.summary.passedCategories).toBe(17);
     // Parent row with non-empty Title must come before child row SJ-L
     expect(result.fixedSheet.rows[0][0]).toBe("split-jacket");
     expect(result.fixedSheet.rows[0][1]).toBe("Split Jacket");
@@ -1353,7 +1353,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     expect(fixed.fixedSheet.rows[1][qtyIdx]).toBe(" ");
     expect(fixed.fixedSheet.rows[2][qtyIdx]).toBe("12");
     expect(fixed.afterReport.summary.readyForShopify).toBe(true);
-    expect(fixed.afterReport.summary.passedCategories).toBe(10);
+    expect(fixed.afterReport.summary.passedCategories).toBe(17);
   });
 
   it("checks HEADER_ISSUE for trailing whitespace, legacy Compare-at header, unknown header, and missing required Handle/Title", () => {
@@ -1481,7 +1481,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
       ],
     });
     expect(fullyClean.afterReport.summary.readyForShopify).toBe(true);
-    expect(fullyClean.afterReport.summary.passedCategories).toBe(10);
+    expect(fullyClean.afterReport.summary.passedCategories).toBe(17);
   });
 
   it("supports selective auto-fix categories and custom defaultInventoryPolicy ('continue')", () => {
@@ -1671,5 +1671,358 @@ describe("Messy Real-World CSV QA Regression Suite (Modes 1, 2 & 3)", () => {
     const invParsed = parseCsvString(inv.csv);
     expect(invParsed.headers).toEqual([...SHOPIFY_INVENTORY_CSV_HEADERS]);
     expect(invParsed.rows.every((r) => r[11] === "East 3PL")).toBe(true);
+  });
+});
+
+// ============================================================================
+// 6 Edge-Case Bugfixes (Mode 1, Mode 2, Mode 3)
+// ============================================================================
+
+describe("6 Targeted Edge-Case Bugfixes", () => {
+  it("Mode 1: flags non-blocking inverted Compare-at < Price warning without blocking safe export", () => {
+    const storeCsv = [
+      "Handle,Title,Option1 Name,Option1 Value,Variant SKU,Variant Price,Variant Compare At Price,Variant Inventory Qty",
+      "alpha-jacket,Alpha Jacket,Size,M,ALP-M,100.00,120.00,10",
+      "alpha-jacket,,,L,ALP-L,100.00,140.00,8",
+      "beta-hat,Beta Hat,Title,Default Title,BET-1,30.00,40.00,5",
+    ].join("\n");
+
+    const supplierCsv = [
+      "SKU,New Price,Compare At,Qty",
+      "ALP-M,135.00,,12", // Price rises above existing Compare-at 120.00 -> inverted!
+      "ALP-L,110.00,99.00,9", // Supplier Compare-at 99.00 < Price 110.00 -> inverted!
+      "BET-1,35.00,45.00,6", // Normal sale price (45 > 35) -> OK
+    ].join("\n");
+
+    const store = parseCsvString(storeCsv, "store.csv");
+    const supplier = parseCsvString(supplierCsv, "supplier.csv");
+    const mapping = autoDetectPatcherMapping(store, supplier);
+    const diff = runPatchDiff(store, supplier, mapping, DEFAULT_PRICING_RULES);
+
+    expect(diff.summary.invertedCompareAtCount).toBe(2);
+    expect(diff.rows.find((r) => r.sku === "ALP-M")?.hasInvertedCompareAt).toBe(true);
+    expect(diff.rows.find((r) => r.sku === "ALP-L")?.hasInvertedCompareAt).toBe(true);
+    expect(diff.rows.find((r) => r.sku === "BET-1")?.hasInvertedCompareAt).toBe(false);
+
+    // Export remains non-blocking and structurally safe
+    const patched = buildSafePatchedSheet(store, diff, { stripImageColumns: true });
+    const safety = verifySafetyInvariants(store, patched, { stripImageColumns: true });
+    expect(safety.safe).toBe(true);
+  });
+
+  it("Mode 1: appends Cost per item column to exported CSV when File A lacks a cost column and supplier cost is mapped", () => {
+    const storeWithoutCostCsv = [
+      "Handle,Title,Option1 Name,Option1 Value,Variant SKU,Variant Price,Variant Inventory Qty,Image Src",
+      "alpha-jacket,Alpha Jacket,Size,M,ALP-M,100.00,10,https://cdn.example.com/a.jpg",
+      "alpha-jacket,,,L,ALP-L,100.00,8,",
+      "alpha-jacket,,,,,,,https://cdn.example.com/a-extra.jpg",
+    ].join("\n");
+
+    const supplierCsv = [
+      "SKU,New Price,Wholesale Cost,Stock Qty",
+      "ALP-M,115.00,52.50,15",
+      "ALP-L,115.00,52.50,11",
+    ].join("\n");
+
+    const store = parseCsvString(storeWithoutCostCsv, "store-no-cost.csv");
+    const supplier = parseCsvString(supplierCsv, "supplier.csv");
+    const mapping = autoDetectPatcherMapping(store, supplier);
+
+    expect(mapping.supplierCostCol).toBe("Wholesale Cost");
+    const diff = runPatchDiff(store, supplier, mapping, DEFAULT_PRICING_RULES);
+    expect(diff.targetColumns.costCol).toBe("");
+    expect(diff.targetColumns.willAppendCostCol).toBe(true);
+
+    // Full export (with image rows preserved): appends Cost per item column cleanly
+    const patchedFull = buildSafePatchedSheet(store, diff, { stripImageColumns: false });
+    const fullCostIdx = findExactHeaderIndex(patchedFull.headers, "Cost per item");
+    expect(fullCostIdx).toBe(store.headers.length);
+    expect(patchedFull.rows[0][fullCostIdx]).toBe("52.50");
+    expect(patchedFull.rows[1][fullCostIdx]).toBe("52.50");
+    expect(patchedFull.rows[2][fullCostIdx]).toBe(""); // image-only row remains blank
+    expect(verifySafetyInvariants(store, patchedFull, { stripImageColumns: false }).safe).toBe(true);
+
+    // Stripped image export: strips Image Src + drops image-only row, keeps appended Cost per item
+    const patchedStripped = buildSafePatchedSheet(store, diff, { stripImageColumns: true });
+    const strippedCostIdx = findExactHeaderIndex(patchedStripped.headers, "Cost per item");
+    expect(strippedCostIdx).toBeGreaterThan(-1);
+    expect(patchedStripped.headers).not.toContain("Image Src");
+    expect(patchedStripped.rows).toHaveLength(2);
+    expect(patchedStripped.rows[0][strippedCostIdx]).toBe("52.50");
+    expect(patchedStripped.rows[1][strippedCostIdx]).toBe("52.50");
+    expect(verifySafetyInvariants(store, patchedStripped, { stripImageColumns: true }).safe).toBe(true);
+
+    // When Cost is NOT mapped, do NOT append Cost per item column
+    const unmappedDiff = runPatchDiff(
+      store,
+      supplier,
+      { ...mapping, supplierCostCol: "" },
+      DEFAULT_PRICING_RULES
+    );
+    expect(unmappedDiff.targetColumns.willAppendCostCol).toBe(false);
+    const unmappedPatched = buildSafePatchedSheet(store, unmappedDiff, { stripImageColumns: true });
+    expect(unmappedPatched.headers).not.toContain("Cost per item");
+  });
+
+  it("Mode 2: compacts blank Option slots left-to-right per product before duplicate detection and CSV export", () => {
+    const gappedOptionsCsv = [
+      "Style Code,Title,Color,Size,Material,SKU,Price,Stock",
+      "ST-100,Merino Beanie,,S,Merino,MB-S,35.00,10",
+      "ST-100,Merino Beanie,,M,Merino,MB-M,35.00,12",
+      "ST-100,Merino Beanie,,M,Merino,MB-M-DUP,35.00,4", // Duplicate after compaction!
+      "ST-200,Canvas Tote,,,Heavy Canvas,CT-1,45.00,8",
+      "ST-200,Canvas Tote,,,Waxed Canvas,CT-2,55.00,6",
+    ].join("\n");
+
+    const sheet = parseCsvString(gappedOptionsCsv, "gapped-options.csv");
+    const mapping = autoDetectBuilderMapping(sheet);
+    const result = buildShopifyCatalog(sheet, mapping);
+
+    const opt1NameIdx = findExactHeaderIndex(result.headers, "Option1 Name");
+    const opt1ValIdx = findExactHeaderIndex(result.headers, "Option1 Value");
+    const opt2NameIdx = findExactHeaderIndex(result.headers, "Option2 Name");
+    const opt2ValIdx = findExactHeaderIndex(result.headers, "Option2 Value");
+    const opt3NameIdx = findExactHeaderIndex(result.headers, "Option3 Name");
+    const opt3ValIdx = findExactHeaderIndex(result.headers, "Option3 Value");
+
+    // Product 1 (Color blank, Size + Material populated): Size -> Option1, Material -> Option2, Option3 blank
+    expect(result.rows[0][opt1NameIdx]).toBe("Size");
+    expect(result.rows[0][opt1ValIdx]).toBe("S");
+    expect(result.rows[0][opt2NameIdx]).toBe("Material");
+    expect(result.rows[0][opt2ValIdx]).toBe("Merino");
+    expect(result.rows[0][opt3NameIdx]).toBe("");
+    expect(result.rows[0][opt3ValIdx]).toBe("");
+
+    // Duplicate detected cleanly on compacted (M / Merino)
+    expect(result.duplicateIssues).toHaveLength(1);
+    expect(result.duplicateIssues[0].optionCombo).toBe("M / Merino");
+
+    // Product 2 (Color + Size blank, Material populated): Material -> Option1, Option2 & Option3 blank
+    expect(result.rows[3][opt1NameIdx]).toBe("Material");
+    expect(result.rows[3][opt1ValIdx]).toBe("Heavy Canvas");
+    expect(result.rows[3][opt2NameIdx]).toBe("");
+    expect(result.rows[3][opt2ValIdx]).toBe("");
+    expect(result.rows[4][opt1ValIdx]).toBe("Waxed Canvas");
+
+    // Resolving the duplicate via override produces a 12/12 Shopify-clean CSV
+    const resolved = buildShopifyCatalog(sheet, mapping, {
+      2: { option1Value: "L" },
+    });
+    expect(resolved.duplicateIssues).toHaveLength(0);
+    const parsedCsv = parseCsvString(resolved.csv, "resolved.csv");
+    expect(auditShopifyCsv(parsedCsv).summary.readyForShopify).toBe(true);
+  });
+
+  it("Mode 3: flags and 1-click auto-fixes dirty Handles (preserving grouping), invalid Fulfillment Service & Booleans, and whitespace-padded Image URLs", () => {
+    const edgeCaseCsv = [
+      "Handle,Title,Published,Option1 Name,Option1 Value,Variant SKU,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy,Variant Fulfillment Service,Variant Price,Variant Requires Shipping,Variant Taxable,Image Src,Status",
+      '"Café Shirt™ — 2026!",Café Shirt,yes,Size,S,CAFE-S,shopify,10,deny,Manual,49.00,1,yes,"  https://cdn.example.com/cafe-s.jpg  ",active',
+      '"Café Shirt™ — 2026!",,no,,M,CAFE-M,shopify,8,deny,FBA,49.00,0,no,https://cdn.example.com/cafe-m.jpg,active',
+      "Clean Product,Clean Product,TRUE,Title,Default Title,CLN-1,shopify,5,deny,shipbob,25.00,TRUE,FALSE,https://cdn.example.com/clean.jpg,active",
+      "Cafe Shirt!,Cafe Shirt Alt,maybe,Title,Default Title,CAFE-ALT,shopify,3,deny,ShipBob 3PL,55.00,TRUE,TRUE,https://cdn.example.com/alt.jpg,active",
+    ].join("\n");
+
+    const sheet = parseCsvString(edgeCaseCsv, "edge-cases.csv");
+    const report = auditShopifyCsv(sheet);
+
+    // 1. Dirty Handles flagged as auto-fixable
+    const dirtyHandleIssues = report.issues.filter((i) => i.code === "DIRTY_HANDLE");
+    expect(dirtyHandleIssues).toHaveLength(3);
+    expect(dirtyHandleIssues.every((i) => i.autoFixable)).toBe(true);
+    const cafeIssue = dirtyHandleIssues.find((i) => i.currentValue === "Café Shirt™ — 2026!");
+    expect(cafeIssue?.suggestedValue).toBe("cafe-shirt-2026");
+    expect(cafeIssue?.rowNumbers).toEqual([2, 3]); // Both rows grouped under the same dirty handle
+
+    // 2. Fulfillment Service & Booleans flagged properly
+    const fulfillmentBoolIssues = report.issues.filter(
+      (i) => i.code === "INVALID_FULFILLMENT_OR_BOOLEAN"
+    );
+    // Row 2: Manual, yes (Published), 1 (Shipping), yes (Taxable) = 4
+    // Row 3: FBA, no (Published), 0 (Shipping), no (Taxable) = 4
+    // Row 4: shipbob (valid lowercase handle!) + TRUE/TRUE/FALSE = 0 issues!
+    // Row 5: ShipBob 3PL (auto-fixable) + maybe (manual Published) = 2
+    expect(fulfillmentBoolIssues).toHaveLength(10);
+    expect(
+      fulfillmentBoolIssues.filter((i) => i.autoFixable).length
+    ).toBe(9);
+    expect(
+      fulfillmentBoolIssues.filter((i) => !i.autoFixable).map((i) => i.currentValue)
+    ).toEqual(["maybe"]);
+
+    // 3. Whitespace-only Malformed Image URL is 1-click Auto-Fixable (NOT Manual)
+    const imageIssues = report.issues.filter((i) => i.code === "MALFORMED_IMAGE_URL");
+    expect(imageIssues).toHaveLength(1);
+    expect(imageIssues[0].autoFixable).toBe(true);
+    expect(imageIssues[0].suggestedValue).toBe("https://cdn.example.com/cafe-s.jpg");
+
+    // Run 1-click Auto-Fix All
+    const fixed = applyValidatorFixes(sheet);
+    const handleIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Handle");
+    const pubIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Published");
+    const fulfillIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Fulfillment Service");
+    const shipIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Requires Shipping");
+    const taxIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Taxable");
+    const imgIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Image Src");
+
+    // Both Café Shirt rows share the exact same clean slug
+    expect(fixed.fixedSheet.rows[0][handleIdx]).toBe("cafe-shirt-2026");
+    expect(fixed.fixedSheet.rows[1][handleIdx]).toBe("cafe-shirt-2026");
+    expect(fixed.fixedSheet.rows[2][handleIdx]).toBe("clean-product");
+    expect(fixed.fixedSheet.rows[3][handleIdx]).toBe("cafe-shirt");
+
+    // Booleans & Fulfillment Services normalized, while valid "shipbob" is preserved
+    expect(fixed.fixedSheet.rows[0][pubIdx]).toBe("TRUE");
+    expect(fixed.fixedSheet.rows[0][shipIdx]).toBe("TRUE");
+    expect(fixed.fixedSheet.rows[0][taxIdx]).toBe("TRUE");
+    expect(fixed.fixedSheet.rows[0][fulfillIdx]).toBe("manual");
+    expect(fixed.fixedSheet.rows[0][imgIdx]).toBe("https://cdn.example.com/cafe-s.jpg");
+
+    expect(fixed.fixedSheet.rows[1][pubIdx]).toBe("FALSE");
+    expect(fixed.fixedSheet.rows[1][shipIdx]).toBe("FALSE");
+    expect(fixed.fixedSheet.rows[1][taxIdx]).toBe("FALSE");
+    expect(fixed.fixedSheet.rows[1][fulfillIdx]).toBe("manual");
+
+    expect(fixed.fixedSheet.rows[2][fulfillIdx]).toBe("shipbob");
+    expect(fixed.fixedSheet.rows[3][fulfillIdx]).toBe("manual");
+
+    // Only the unrecognized "maybe" Published value remains as manual
+    expect(fixed.afterReport.summary.manualCount).toBe(1);
+
+    // Inline manual edit (including blank clear) brings sheet to 12/12 readyForShopify
+    const manualCleared = applyValidatorFixes(fixed.fixedSheet, {
+      categories: [],
+      cellEdits: [{ rowIndex: 3, colIndex: pubIdx, value: "" }],
+    });
+    expect(manualCleared.afterReport.summary.readyForShopify).toBe(true);
+    expect(manualCleared.afterReport.summary.passedCategories).toBe(17);
+    expect(manualCleared.fixedSheet.rows[3][pubIdx]).toBe("");
+  });
+});
+
+// ============================================================================
+// Shopify Dev Store Import Fixes (5 Mode 3 Checks + 3 Mode 2 Fixes)
+// ============================================================================
+
+describe("Shopify Dev Store Import Fixes", () => {
+  it("Mode 3: catches Missing Option Values, Blank Handles, Negative Prices/Weights, Orphan & Duplicate Image Positions, and Non-Direct Image URLs", () => {
+    const devStoreCsv = [
+      "Handle,Title,Option1 Name,Option1 Value,Option2 Name,Option2 Value,Variant SKU,Variant Grams,Variant Inventory Tracker,Variant Inventory Qty,Variant Inventory Policy,Variant Fulfillment Service,Variant Price,Variant Compare At Price,Cost per item,Image Src,Image Position,Status",
+      "alpine-vest,Alpine Vest,Color,Navy,Size,S,AV-NVY-S,320,shopify,10,deny,manual,120.00,150.00,55.00,https://cdn.example.com/av-1.jpg,1,active",
+      "alpine-vest,,,Navy,,,AV-NVY-MISSING-SIZE,-150,shopify,6,deny,manual,-29.99,-39.99,-12.50,https://cdn.example.com/av-2.jpg,1,active", // Missing Option2 Value, negative Grams/Price/CompareAt/Cost, dup Image Pos 1
+      "alpine-vest,,,,,,,,,,,,,,,https://cdn.example.com/av-3.jpg,2,active", // Pure image-only row: MUST NOT trigger Missing Option Value!
+      "alpine-vest,,,,,,,,,,,,,,,,3,active", // Orphan Image Position 3 without Image Src
+      ",Trail Cap — 2026!,Title,Default Title,,,TC-1,90,shopify,12,deny,manual,28.00,,,https://drive.google.com/file/d/1AbCdEfGh/view?usp=sharing,1,active", // Blank Handle (with Title -> auto-fix), Google Drive viewer link
+      ",,,Default Title,,,NO-HANDLE-2,90,shopify,4,deny,manual,28.00,,,https://www.dropbox.com/s/abc123/cap.jpg?dl=0,1,active", // Blank Handle without Title -> manual, Dropbox viewer link
+    ].join("\n");
+
+    const sheet = parseCsvString(devStoreCsv, "dev-store-issues.csv");
+    const report = auditShopifyCsv(sheet);
+
+    expect(report.summary.totalCategories).toBe(17);
+
+    // 1. Missing Option Value: flagged ONLY on row 3 (AV-NVY-MISSING-SIZE), NOT on pure image-only row 4
+    const missingOpt = report.issues.filter((i) => i.code === "MISSING_OPTION_VALUE");
+    expect(missingOpt).toHaveLength(1);
+    expect(missingOpt[0].autoFixable).toBe(false);
+    expect(missingOpt[0].columnName).toBe("Option2 Value");
+    expect(missingOpt[0].rowNumbers).toEqual([3]);
+
+    // 2. Blank Handles: row 6 (has Title -> autoFixable to "trail-cap-2026"), row 7 (no Title -> manual)
+    const blankHandles = report.issues.filter((i) => i.code === "BLANK_HANDLE");
+    expect(blankHandles).toHaveLength(2);
+    expect(blankHandles[0].autoFixable).toBe(true);
+    expect(blankHandles[0].suggestedValue).toBe("trail-cap-2026");
+    expect(blankHandles[1].autoFixable).toBe(false);
+
+    // 3. Negative numeric values: Grams (-150 auto-fixable -> 0), Price (-29.99 manual), CompareAt (-39.99 manual), Cost (-12.50 manual)
+    const negNums = report.issues.filter((i) => i.code === "NEGATIVE_NUMERIC_VALUE");
+    expect(negNums).toHaveLength(4);
+    expect(negNums.filter((i) => i.autoFixable).map((i) => i.columnName)).toEqual([
+      "Variant Grams",
+    ]);
+    expect(
+      negNums.filter((i) => !i.autoFixable).map((i) => i.columnName).sort()
+    ).toEqual(["Cost per item", "Variant Compare At Price", "Variant Price"]);
+
+    // 4. Orphan & Duplicate Image Positions
+    const imgPosIssues = report.issues.filter((i) => i.code === "IMAGE_POSITION_ISSUE");
+    expect(imgPosIssues).toHaveLength(2);
+    expect(imgPosIssues.every((i) => i.autoFixable)).toBe(true);
+    expect(imgPosIssues.some((i) => i.title.includes("Orphan Image Position") && i.suggestedValue === "")).toBe(true);
+    expect(imgPosIssues.some((i) => i.title.includes("Duplicate Image Position") && i.handle === "alpine-vest")).toBe(true);
+
+    // 5. Non-direct Image URLs: Google Drive + Dropbox warned (severity: "warning")
+    const nonDirect = report.issues.filter((i) => i.code === "NON_DIRECT_IMAGE_URL");
+    expect(nonDirect).toHaveLength(2);
+    expect(nonDirect.every((i) => i.severity === "warning" && !i.autoFixable)).toBe(true);
+
+    // Auto-fix all fixable issues
+    const fixed = applyValidatorFixes(sheet);
+    const handleIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Handle");
+    const gramsIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Variant Grams");
+    const imgPosIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Image Position");
+
+    // Blank handle with Title auto-slugified
+    expect(fixed.fixedSheet.rows[4][handleIdx]).toBe("trail-cap-2026");
+    // Negative grams clamped to 0
+    expect(fixed.fixedSheet.rows[1][gramsIdx]).toBe("0");
+    // Duplicate image positions on alpine-vest renumbered 1, 2, 3 and orphan pos cleared to ""
+    expect(fixed.fixedSheet.rows[0][imgPosIdx]).toBe("1");
+    expect(fixed.fixedSheet.rows[1][imgPosIdx]).toBe("2");
+    expect(fixed.fixedSheet.rows[2][imgPosIdx]).toBe("3");
+    expect(fixed.fixedSheet.rows[3][imgPosIdx]).toBe("");
+    // Zero remaining IMAGE_POSITION_ISSUE
+    expect(
+      fixed.afterReport.issues.filter((i) => i.code === "IMAGE_POSITION_ISSUE")
+    ).toHaveLength(0);
+  });
+
+  it("Mode 2: strips full <script>/<style> blocks from Body (HTML), auto-maps Category -> Type, and keeps Vendor blank unless configured", () => {
+    const supplierCsv = [
+      "Style Code,Title,Description,Category,Color,Size,SKU,Price,Stock",
+      'ST-9,Backcountry Shell,"<style>.hero { color: red; }</style><p>Waterproof 3L shell.</p><script type=""text/javascript"">alert(""xss"");\nconsole.log(123);</script>",Outerwear,Olive,M,BCS-OLV-M,210.00,15',
+      'ST-9,Backcountry Shell,"<script>window.evil=true</script>",Outerwear,Olive,L,BCS-OLV-L,210.00,10',
+    ].join("\n");
+
+    const sheet = parseCsvString(supplierCsv, "supplier-no-vendor.csv");
+    const mapping = autoDetectBuilderMapping(sheet);
+
+    // 1. Generic "Category" auto-maps to Shopify "Type" instead of "Product Category"
+    expect(mapping.columns.Type).toBe("Category");
+    expect(mapping.columns["Product Category"]).toBeUndefined();
+
+    // 2. Vendor default is blank (never hardcoded to "SkuPatch")
+    expect(mapping.defaults.vendor).toBe("");
+
+    const built = buildShopifyCatalog(sheet, mapping);
+    const bodyIdx = findExactHeaderIndex(built.headers, "Body (HTML)");
+    const vendorIdx = findExactHeaderIndex(built.headers, "Vendor");
+    const typeIdx = findExactHeaderIndex(built.headers, "Type");
+    const prodCatIdx = findExactHeaderIndex(built.headers, "Product Category");
+
+    // Full <script>...</script> and <style>...</style> blocks + inner code stripped cleanly
+    expect(built.rows[0][bodyIdx]).toBe("<p>Waterproof 3L shell.</p>");
+    expect(built.rows[0][bodyIdx]).not.toContain("alert");
+    expect(built.rows[0][bodyIdx]).not.toContain(".hero");
+
+    // Category landed in Type, Product Category stays blank, Vendor stays blank (not "SkuPatch")
+    expect(built.rows[0][typeIdx]).toBe("Outerwear");
+    expect(built.rows[0][prodCatIdx]).toBe("");
+    expect(built.rows[0][vendorIdx]).toBe("");
+
+    // Optional user-entered Default Vendor applies cleanly when specified
+    const builtWithDefaultVendor = buildShopifyCatalog(sheet, {
+      ...mapping,
+      defaults: { ...mapping.defaults, vendor: "Acme Outdoor" },
+    });
+    expect(builtWithDefaultVendor.rows[0][vendorIdx]).toBe("Acme Outdoor");
+    // Child variant row still keeps parent-only Vendor blank
+    expect(builtWithDefaultVendor.rows[1][vendorIdx]).toBe("");
+
+    // Built catalog passes all 17 Mode 3 pre-flight checks
+    const parsedOut = parseCsvString(built.csv, "built.csv");
+    const audit = auditShopifyCsv(parsedOut);
+    expect(audit.summary.readyForShopify).toBe(true);
+    expect(audit.summary.passedCategories).toBe(17);
   });
 });

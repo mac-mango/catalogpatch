@@ -438,7 +438,8 @@ export function formatQuantity(value: number): string {
  */
 export function slugifyHandle(input: string): string {
   const cleaned = replaceSmartQuotes(input)
-    .value.normalize("NFKD")
+    .value.replace(/[™®©℠]/g, "")
+    .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
