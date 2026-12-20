@@ -157,7 +157,7 @@ const PREFLIGHT_CHECKS_PREVIEW: readonly PreflightCheckPreview[] = [
   {
     code: "IMAGE_POSITION_ISSUE",
     label: "Orphan & Duplicate Image Positions",
-    summary: "Clears orphan Image Positions with blank Image Src and renumbers duplicate positions 1..N.",
+    summary: "Clears orphan Image Position & Image Alt Text with blank Image Src and renumbers duplicate positions 1..N.",
     mode: "Auto-Fix",
   },
   {
@@ -594,6 +594,47 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
         ]);
         onNotify(
           `Renumbered Image Positions 1–${cellEdits.length} on Handle "${issue.handle}".`
+        );
+        return;
+      }
+    }
+
+    // 1d. Single-row orphan Image Position / Image Alt Text clear (clears both columns on that row)
+    if (issue.code === "IMAGE_POSITION_ISSUE" && issue.rowIndex !== undefined) {
+      const targetRowIndex = issue.rowIndex;
+      const imagePosCol = findHeaderIndex(workingSheet.headers, "Image Position");
+      const imageAltCol = findHeaderIndex(workingSheet.headers, "Image Alt Text");
+      const cellEdits: { rowIndex: number; colIndex: number; value: string }[] = [];
+      if (imagePosCol !== -1) {
+        cellEdits.push({ rowIndex: targetRowIndex, colIndex: imagePosCol, value: "" });
+      }
+      if (imageAltCol !== -1) {
+        cellEdits.push({ rowIndex: targetRowIndex, colIndex: imageAltCol, value: "" });
+      }
+
+      if (cellEdits.length > 0) {
+        const result = applyValidatorFixes(workingSheet, {
+          categories: [],
+          cellEdits,
+        });
+        const fixedDelta = Math.max(1, result.fixedIssueCount);
+        setWorkingSheet(result.fixedSheet);
+        setHasModifiedSheet(true);
+        setCumulativeFixedCount((prev) => prev + fixedDelta);
+        setIsFixSummaryExpanded(true);
+        setFixLog((prev) => [
+          ...prev,
+          {
+            id: `auto-one-${prev.length + 1}-${issue.code}`,
+            kind: "auto",
+            code: issue.code,
+            label: CATEGORY_LABELS[issue.code],
+            count: fixedDelta,
+            detail: `Row ${targetRowIndex + 2} · Cleared orphan Image Position & Image Alt Text`,
+          },
+        ]);
+        onNotify(
+          `Cleared orphan Image Position & Image Alt Text on Row ${targetRowIndex + 2}.`
         );
         return;
       }

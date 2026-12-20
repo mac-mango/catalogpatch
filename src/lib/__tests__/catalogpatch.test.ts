@@ -2025,4 +2025,40 @@ describe("Shopify Dev Store Import Fixes", () => {
     expect(audit.summary.readyForShopify).toBe(true);
     expect(audit.summary.passedCategories).toBe(17);
   });
+
+  it("Mode 3: catches orphan Image Alt Text (alone or with Image Position) when Image Src is blank and clears both in 1 click", () => {
+    const orphanAltCsv = [
+      "Handle,Title,Option1 Name,Option1 Value,Variant SKU,Variant Price,Image Src,Image Position,Image Alt Text,Status",
+      "merino-hat,Merino Hat,Size,S,MH-S,35.00,https://cdn.example.com/hat.jpg,1,Merino Hat Main,active",
+      "merino-hat,,,M,MH-M,35.00,,,Stray Alt Text Only,active",
+      "merino-hat,,,L,MH-L,35.00,,2,Stray Pos And Alt,active",
+    ].join("\n");
+
+    const sheet = parseCsvString(orphanAltCsv, "orphan-alt.csv");
+    const report = auditShopifyCsv(sheet);
+
+    const issues = report.issues.filter((i) => i.code === "IMAGE_POSITION_ISSUE");
+    expect(issues).toHaveLength(2);
+    expect(issues.every((i) => i.severity === "error" && i.autoFixable)).toBe(true);
+    expect(issues.every((i) => i.description.includes("Missing image source data"))).toBe(true);
+    expect(issues[0].rowNumbers).toEqual([3]);
+    expect(issues[1].rowNumbers).toEqual([4]);
+
+    const fixed = applyValidatorFixes(sheet);
+    const posIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Image Position");
+    const altIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Image Alt Text");
+
+    // Row 1 (has Image Src) untouched
+    expect(fixed.fixedSheet.rows[0][posIdx]).toBe("1");
+    expect(fixed.fixedSheet.rows[0][altIdx]).toBe("Merino Hat Main");
+
+    // Row 2 (orphan alt only) and Row 3 (orphan pos + alt) both cleared
+    expect(fixed.fixedSheet.rows[1][posIdx]).toBe("");
+    expect(fixed.fixedSheet.rows[1][altIdx]).toBe("");
+    expect(fixed.fixedSheet.rows[2][posIdx]).toBe("");
+    expect(fixed.fixedSheet.rows[2][altIdx]).toBe("");
+
+    expect(fixed.afterReport.summary.readyForShopify).toBe(true);
+    expect(fixed.afterReport.summary.passedCategories).toBe(17);
+  });
 });

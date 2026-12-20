@@ -207,7 +207,7 @@ const CATEGORY_METADATA: readonly CategoryMetadata[] = [
     code: "IMAGE_POSITION_ISSUE",
     label: "Orphan & Duplicate Image Positions",
     description:
-      "Image Position must be blank when Image Src is empty and unique (1..N) across image rows within the same Handle.",
+      "Image Position and Image Alt Text must be blank when Image Src is empty, and Image Positions must be unique (1..N) per Handle.",
   },
   {
     code: "NON_DIRECT_IMAGE_URL",
@@ -1689,39 +1689,64 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
   }
 
   // -------------------------------------------------------------------------
-  // 15. IMAGE_POSITION_ISSUE (orphan positions without Image Src + duplicates per Handle)
+  // 15. IMAGE_POSITION_ISSUE (orphan Position/Alt Text without Image Src + duplicates per Handle)
   // -------------------------------------------------------------------------
   const imageSrcCol = findHeaderIndex(headers, "Image Src");
   const imagePosCol = findHeaderIndex(headers, "Image Position");
-  if (imagePosCol !== -1) {
-    const imagePosColName = headers[imagePosCol];
+  const imageAltCol = findHeaderIndex(headers, "Image Alt Text");
+  if (imagePosCol !== -1 || imageAltCol !== -1) {
+    const imagePosColName = imagePosCol !== -1 ? headers[imagePosCol] : undefined;
+    const imageAltColName = imageAltCol !== -1 ? headers[imageAltCol] : undefined;
 
     for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
       const row = rows[rowIndex];
-      const rawPos = getCell(row, imagePosCol);
-      if (rawPos.trim() === "") continue;
       const rawSrc = imageSrcCol !== -1 ? getCell(row, imageSrcCol).trim() : "";
       if (rawSrc !== "") continue;
 
+      const rawPos = imagePosCol !== -1 ? getCell(row, imagePosCol) : "";
+      const rawAlt = imageAltCol !== -1 ? getCell(row, imageAltCol) : "";
+      const hasOrphanPos = rawPos.trim() !== "";
+      const hasOrphanAlt = rawAlt.trim() !== "";
+      if (!hasOrphanPos && !hasOrphanAlt) continue;
+
       const csvRow = toCsvRowNumber(rowIndex);
+      const title =
+        hasOrphanPos && hasOrphanAlt
+          ? `Orphan Image Position & Alt Text without Image Src (row ${csvRow})`
+          : hasOrphanPos
+            ? `Orphan Image Position "${rawPos.trim()}" without Image Src (row ${csvRow})`
+            : `Orphan Image Alt Text without Image Src (row ${csvRow})`;
+      const columnName =
+        hasOrphanPos && hasOrphanAlt
+          ? `${imagePosColName} / ${imageAltColName}`
+          : hasOrphanPos
+            ? imagePosColName
+            : imageAltColName;
+      const currentValue =
+        hasOrphanPos && hasOrphanAlt
+          ? `Pos: "${rawPos.trim()}", Alt: "${rawAlt.trim()}"`
+          : hasOrphanPos
+            ? rawPos
+            : rawAlt;
+
       issues.push({
         id: nextId("IMAGE_POSITION_ISSUE"),
         code: "IMAGE_POSITION_ISSUE",
         severity: "error",
         autoFixable: true,
-        title: `Orphan Image Position "${rawPos.trim()}" without Image Src (row ${csvRow})`,
-        description: `Row ${csvRow} sets Image Position to "${rawPos.trim()}" while Image Src is blank. Shopify rejects rows with an Image Position but no Image Src. Auto-fix clears Image Position.`,
+        title,
+        description: `Row ${csvRow} has Image Position or Image Alt Text set while Image Src is blank. Shopify rejects rows with Image Position or Image Alt Text when Image Src is blank with 'Missing image source data'. Auto-fix clears both Image Position and Image Alt Text on this row.`,
         rowNumbers: [csvRow],
         rowIndex,
-        colIndex: imagePosCol,
-        columnName: imagePosColName,
-        currentValue: rawPos,
+        colIndex: hasOrphanPos ? imagePosCol : imageAltCol,
+        columnName,
+        currentValue,
         suggestedValue: "",
         handle: rowHandleAt(rowIndex),
       });
     }
 
-    if (handleCol !== -1 && imageSrcCol !== -1) {
+    if (handleCol !== -1 && imageSrcCol !== -1 && imagePosCol !== -1) {
       const dupPosGroups = findDuplicateImagePositions(
         rows,
         handleCol,
@@ -2200,27 +2225,36 @@ export function applyValidatorFixes(
     }
   }
 
-  // 10. IMAGE_POSITION_ISSUE: clear orphan Image Positions and renumber duplicate positions 1..N per Handle
+  // 10. IMAGE_POSITION_ISSUE: clear orphan Image Positions & Alt Text and renumber duplicate positions 1..N per Handle
   if (enabledCategories.has("IMAGE_POSITION_ISSUE")) {
     const handleCol = findHeaderIndex(headers, "Handle");
     const imageSrcCol = findHeaderIndex(headers, "Image Src");
     const imagePosCol = findHeaderIndex(headers, "Image Position");
-    if (imagePosCol !== -1) {
+    const imageAltCol = findHeaderIndex(headers, "Image Alt Text");
+    if (imagePosCol !== -1 || imageAltCol !== -1) {
       let imagePosFixCount = 0;
 
-      // Clear orphan Image Positions where Image Src is blank
+      // Clear orphan Image Position and Image Alt Text where Image Src is blank
       for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
-        const rawPos = getCell(rows[rowIndex], imagePosCol).trim();
-        if (!rawPos) continue;
         const rawSrc = imageSrcCol !== -1 ? getCell(rows[rowIndex], imageSrcCol).trim() : "";
-        if (!rawSrc) {
+        if (rawSrc !== "") continue;
+        const hasOrphanPos =
+          imagePosCol !== -1 && getCell(rows[rowIndex], imagePosCol).trim() !== "";
+        const hasOrphanAlt =
+          imageAltCol !== -1 && getCell(rows[rowIndex], imageAltCol).trim() !== "";
+        if (!hasOrphanPos && !hasOrphanAlt) continue;
+
+        if (imagePosCol !== -1) {
           rows[rowIndex][imagePosCol] = "";
-          imagePosFixCount += 1;
         }
+        if (imageAltCol !== -1) {
+          rows[rowIndex][imageAltCol] = "";
+        }
+        imagePosFixCount += 1;
       }
 
       // Renumber 1..N on any Handle that has duplicate Image Positions
-      if (handleCol !== -1 && imageSrcCol !== -1) {
+      if (handleCol !== -1 && imageSrcCol !== -1 && imagePosCol !== -1) {
         const dupPosGroups = findDuplicateImagePositions(
           rows,
           handleCol,
