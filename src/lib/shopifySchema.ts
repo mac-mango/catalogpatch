@@ -456,3 +456,27 @@ export function normalizeMatchKey(raw: string, normalizeCaseAndSpace: boolean): 
   if (!normalizeCaseAndSpace) return stripped;
   return stripped.trim().replace(/\s+/g, " ").toUpperCase();
 }
+
+const UNSAFE_HTML_BLOCK_RE = /<(?:script|style)\b/i;
+
+/**
+ * Detect <script> or <style> tags inside HTML content (e.g. Body (HTML)).
+ */
+export function hasUnsafeHtmlBlocks(raw: string): boolean {
+  if (!raw) return false;
+  return UNSAFE_HTML_BLOCK_RE.test(raw);
+}
+
+/**
+ * Strip full <script>...</script> and <style>...</style> blocks (including
+ * inner code/text and unclosed trailing tags) without altering valid HTML.
+ */
+export function stripUnsafeHtmlBlocks(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
+    .replace(/<script\b[^>]*>[\s\S]*$/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*$/gi, "")
+    .trim();
+}

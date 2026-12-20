@@ -842,7 +842,13 @@ describe("Mode 1: Safe Price & Stock Patcher Hard Invariants", () => {
       "HS Code",
       "COO",
       "Location",
-      "Available",
+      "Bin name",
+      "Incoming (not editable)",
+      "Unavailable (not editable)",
+      "Committed (not editable)",
+      "Available (not editable)",
+      "On hand (current)",
+      "On hand (new)",
     ]);
     expect(parsed.rows).toHaveLength(5);
 
@@ -861,7 +867,13 @@ describe("Mode 1: Safe Price & Stock Patcher Hard Invariants", () => {
     expect(leadingZeroRow?.[9]).toBe("");
     expect(leadingZeroRow?.[10]).toBe("");
     expect(leadingZeroRow?.[11]).toBe("West Coast 3PL");
-    expect(leadingZeroRow?.[12]).toBe("28");
+    expect(leadingZeroRow?.[12]).toBe(""); // Bin name
+    expect(leadingZeroRow?.[13]).toBe(""); // Incoming (not editable)
+    expect(leadingZeroRow?.[14]).toBe(""); // Unavailable (not editable)
+    expect(leadingZeroRow?.[15]).toBe(""); // Committed (not editable)
+    expect(leadingZeroRow?.[16]).toBe(""); // Available (not editable)
+    expect(leadingZeroRow?.[17]).toBe(""); // On hand (current)
+    expect(leadingZeroRow?.[18]).toBe("28"); // On hand (new)
 
     // Verify blank location falls back to "Shop location"
     const defaultLocCsv = exportInventoryOnlyCsv(storeLeadingZero, diff, "   ");
@@ -952,7 +964,7 @@ describe("Mode 2: Variant-Safe New Catalog Builder Invariants", () => {
     const parsedCatalog = parseCsvString(result.csv, "built-catalog.csv");
     const validation = auditShopifyCsv(parsedCatalog);
     expect(validation.summary.readyForShopify).toBe(true);
-    expect(validation.summary.passedCategories).toBe(17);
+    expect(validation.summary.passedCategories).toBe(18);
   });
 
   it("detects duplicate (Color, Size) option combinations within a Handle and clears them via optionOverrides", () => {
@@ -1159,7 +1171,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const report = auditShopifyCsv(brokenSheet);
 
     expect(report.summary.totalRows).toBe(8);
-    expect(report.summary.totalCategories).toBe(17);
+    expect(report.summary.totalCategories).toBe(18);
     expect(report.summary.readyForShopify).toBe(false);
 
     const detectedCodes = new Set(report.issues.map((issue) => issue.code));
@@ -1194,7 +1206,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     expect(issuesOf("BLANK_INVENTORY_QTY")).toHaveLength(0);
     expect(issuesOf("HEADER_ISSUE")).toHaveLength(0);
     expect(issuesOf("MALFORMED_IMAGE_URL")).toHaveLength(0);
-    expect(report.summary.passedCategories).toBe(11);
+    expect(report.summary.passedCategories).toBe(12);
   });
 
   it("auto-fixes the 4 fixable categories (with parent row Title first on regrouping) and reaches 9/9 readyForShopify after inline cellEdits for the 2 manual issues", () => {
@@ -1271,7 +1283,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const finalResult = applyValidatorFixes(fixedSheet, { cellEdits: step2Edits });
 
     expect(finalResult.afterReport.summary.readyForShopify).toBe(true);
-    expect(finalResult.afterReport.summary.passedCategories).toBe(17);
+    expect(finalResult.afterReport.summary.passedCategories).toBe(18);
     expect(finalResult.afterReport.summary.totalIssues).toBe(0);
     expect(finalResult.afterReport.summary.errorCount).toBe(0);
     expect(finalResult.remainingManualCount).toBe(0);
@@ -1280,7 +1292,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const reparsedClean = parseCsvString(finalResult.fixedCsv, "clean-shopify.csv");
     const roundTripAudit = auditShopifyCsv(reparsedClean);
     expect(roundTripAudit.summary.readyForShopify).toBe(true);
-    expect(roundTripAudit.summary.passedCategories).toBe(17);
+    expect(roundTripAudit.summary.passedCategories).toBe(18);
 
     // Step 2b: Also verify single-pass applyValidatorFixes(brokenSheet, { cellEdits }) works before regrouping
     const beforeBarcode = autoFixResult.beforeReport.issues.find(
@@ -1304,7 +1316,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
       ],
     });
     expect(oneShotResult.afterReport.summary.readyForShopify).toBe(true);
-    expect(oneShotResult.afterReport.summary.passedCategories).toBe(17);
+    expect(oneShotResult.afterReport.summary.passedCategories).toBe(18);
   });
 
   it("places parent row with Title first even when a child variant row appeared earlier in a non-contiguous Handle", () => {
@@ -1319,7 +1331,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     const result = applyValidatorFixes(sheet);
 
     expect(result.afterReport.summary.readyForShopify).toBe(true);
-    expect(result.afterReport.summary.passedCategories).toBe(17);
+    expect(result.afterReport.summary.passedCategories).toBe(18);
     // Parent row with non-empty Title must come before child row SJ-L
     expect(result.fixedSheet.rows[0][0]).toBe("split-jacket");
     expect(result.fixedSheet.rows[0][1]).toBe("Split Jacket");
@@ -1353,7 +1365,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
     expect(fixed.fixedSheet.rows[1][qtyIdx]).toBe(" ");
     expect(fixed.fixedSheet.rows[2][qtyIdx]).toBe("12");
     expect(fixed.afterReport.summary.readyForShopify).toBe(true);
-    expect(fixed.afterReport.summary.passedCategories).toBe(17);
+    expect(fixed.afterReport.summary.passedCategories).toBe(18);
   });
 
   it("checks HEADER_ISSUE for trailing whitespace, legacy Compare-at header, unknown header, and missing required Handle/Title", () => {
@@ -1481,7 +1493,7 @@ describe("Mode 3: CSV Pre-Flight Validator & Auto-Fixer", () => {
       ],
     });
     expect(fullyClean.afterReport.summary.readyForShopify).toBe(true);
-    expect(fullyClean.afterReport.summary.passedCategories).toBe(17);
+    expect(fullyClean.afterReport.summary.passedCategories).toBe(18);
   });
 
   it("supports selective auto-fix categories and custom defaultInventoryPolicy ('continue')", () => {
@@ -1670,7 +1682,11 @@ describe("Messy Real-World CSV QA Regression Suite (Modes 1, 2 & 3)", () => {
     expect(inv.rowCount).toBe(5); // 6 variants minus SKU-003 whose qty is still "Out of Stock"
     const invParsed = parseCsvString(inv.csv);
     expect(invParsed.headers).toEqual([...SHOPIFY_INVENTORY_CSV_HEADERS]);
+    expect(invParsed.headers).toHaveLength(19);
     expect(invParsed.rows.every((r) => r[11] === "East 3PL")).toBe(true);
+    expect(invParsed.rows.every((r) => r.slice(12, 18).every((c) => c === ""))).toBe(true);
+    expect(invParsed.rows.find((r) => r[8] === "SKU-005")?.[18]).toBe("8");
+    expect(invParsed.rows.find((r) => r[8] === "SKU-006")?.[18]).toBe("20");
   });
 });
 
@@ -1898,7 +1914,7 @@ describe("6 Targeted Edge-Case Bugfixes", () => {
       cellEdits: [{ rowIndex: 3, colIndex: pubIdx, value: "" }],
     });
     expect(manualCleared.afterReport.summary.readyForShopify).toBe(true);
-    expect(manualCleared.afterReport.summary.passedCategories).toBe(17);
+    expect(manualCleared.afterReport.summary.passedCategories).toBe(18);
     expect(manualCleared.fixedSheet.rows[3][pubIdx]).toBe("");
   });
 });
@@ -1922,7 +1938,7 @@ describe("Shopify Dev Store Import Fixes", () => {
     const sheet = parseCsvString(devStoreCsv, "dev-store-issues.csv");
     const report = auditShopifyCsv(sheet);
 
-    expect(report.summary.totalCategories).toBe(17);
+    expect(report.summary.totalCategories).toBe(18);
 
     // 1. Missing Option Value: flagged ONLY on row 3 (AV-NVY-MISSING-SIZE), NOT on pure image-only row 4
     const missingOpt = report.issues.filter((i) => i.code === "MISSING_OPTION_VALUE");
@@ -2027,7 +2043,7 @@ describe("Shopify Dev Store Import Fixes", () => {
     const parsedOut = parseCsvString(built.csv, "built.csv");
     const audit = auditShopifyCsv(parsedOut);
     expect(audit.summary.readyForShopify).toBe(true);
-    expect(audit.summary.passedCategories).toBe(17);
+    expect(audit.summary.passedCategories).toBe(18);
   });
 
   it("Mode 3: catches orphan Image Alt Text (alone or with Image Position) when Image Src is blank and clears both in 1 click", () => {
@@ -2063,6 +2079,32 @@ describe("Shopify Dev Store Import Fixes", () => {
     expect(fixed.fixedSheet.rows[2][altIdx]).toBe("");
 
     expect(fixed.afterReport.summary.readyForShopify).toBe(true);
-    expect(fixed.afterReport.summary.passedCategories).toBe(17);
+    expect(fixed.afterReport.summary.passedCategories).toBe(18);
+  });
+
+  it("Mode 3: flags and 1-click auto-strips <script> and <style> blocks (including inner text) from Body (HTML)", () => {
+    const htmlCsv = [
+      "Handle,Title,Body (HTML),Option1 Name,Option1 Value,Variant SKU,Variant Price,Status",
+      'camp-mug,Camp Mug,"<style>.promo { display: none; }</style><p>Enamel camp mug.</p><script type=""text/javascript"">alert(""xss"");\nwindow.bad = 1;</script>",Title,Default Title,CM-1,24.00,active',
+      'clean-mug,Clean Mug,"<p>Safe <strong>description</strong>.</p>",Title,Default Title,CM-2,24.00,active',
+    ].join("\n");
+
+    const sheet = parseCsvString(htmlCsv, "unsafe-html.csv");
+    const report = auditShopifyCsv(sheet);
+
+    const htmlIssues = report.issues.filter((i) => i.code === "UNSAFE_HTML_TAGS");
+    expect(htmlIssues).toHaveLength(1);
+    expect(htmlIssues[0].autoFixable).toBe(true);
+    expect(htmlIssues[0].rowNumbers).toEqual([2]);
+    expect(htmlIssues[0].suggestedValue).toBe("<p>Enamel camp mug.</p>");
+
+    const fixed = applyValidatorFixes(sheet);
+    const bodyIdx = findExactHeaderIndex(fixed.fixedSheet.headers, "Body (HTML)");
+    expect(fixed.fixedSheet.rows[0][bodyIdx]).toBe("<p>Enamel camp mug.</p>");
+    expect(fixed.fixedSheet.rows[0][bodyIdx]).not.toContain("alert");
+    expect(fixed.fixedSheet.rows[0][bodyIdx]).not.toContain(".promo");
+    expect(fixed.fixedSheet.rows[1][bodyIdx]).toBe("<p>Safe <strong>description</strong>.</p>");
+    expect(fixed.afterReport.summary.readyForShopify).toBe(true);
+    expect(fixed.afterReport.summary.passedCategories).toBe(18);
   });
 });

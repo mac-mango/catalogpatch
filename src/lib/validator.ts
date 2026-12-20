@@ -10,6 +10,8 @@ import {
   parseFlexibleNumber,
   formatPrice,
   slugifyHandle,
+  hasUnsafeHtmlBlocks,
+  stripUnsafeHtmlBlocks,
 } from "./shopifySchema";
 import { SHOPIFY_INVENTORY_CSV_HEADERS } from "./patcher";
 
@@ -19,6 +21,7 @@ export type ValidationIssueCode =
   | "DIRTY_HANDLE"
   | "SCIENTIFIC_NOTATION_BARCODE"
   | "SMART_QUOTES"
+  | "UNSAFE_HTML_TAGS"
   | "EUROPEAN_DECIMAL_COMMA"
   | "NEGATIVE_NUMERIC_VALUE"
   | "INVALID_INVENTORY_POLICY"
@@ -215,6 +218,12 @@ const CATEGORY_METADATA: readonly CategoryMetadata[] = [
     description:
       "Warns on Google Drive, Dropbox, or cloud viewer links in Image Src that return HTML pages instead of raw image files.",
   },
+  {
+    code: "UNSAFE_HTML_TAGS",
+    label: "Script & Style HTML Blocks",
+    description:
+      "Strips <script>...</script> and <style>...</style> blocks (including inner code/text) from Body (HTML) so executable code never leaks into product descriptions.",
+  },
 ] as const;
 
 const CATEGORY_LABEL_MAP: Record<ValidationIssueCode, string> = CATEGORY_METADATA.reduce(
@@ -228,6 +237,7 @@ const CATEGORY_LABEL_MAP: Record<ValidationIssueCode, string> = CATEGORY_METADAT
 const ALL_AUTO_FIXABLE_CATEGORIES: readonly ValidationIssueCode[] = [
   "HEADER_ISSUE",
   "SMART_QUOTES",
+  "UNSAFE_HTML_TAGS",
   "BLANK_HANDLE",
   "DIRTY_HANDLE",
   "EUROPEAN_DECIMAL_COMMA",
@@ -1785,6 +1795,36 @@ export function auditShopifyCsv(sheet: ParsedSheet): ValidationReport {
   }
 
   // -------------------------------------------------------------------------
+  // 17. UNSAFE_HTML_TAGS (<script>...</script> & <style>...</style> in Body (HTML))
+  // -------------------------------------------------------------------------
+  const bodyHtmlCol = findHeaderIndex(headers, "Body (HTML)");
+  if (bodyHtmlCol !== -1) {
+    const bodyColName = headers[bodyHtmlCol];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const rawBody = getCell(rows[rowIndex], bodyHtmlCol);
+      if (!hasUnsafeHtmlBlocks(rawBody)) continue;
+
+      const suggested = stripUnsafeHtmlBlocks(rawBody);
+      const csvRow = toCsvRowNumber(rowIndex);
+      issues.push({
+        id: nextId("UNSAFE_HTML_TAGS"),
+        code: "UNSAFE_HTML_TAGS",
+        severity: "error",
+        autoFixable: true,
+        title: `Unsafe <script> or <style> block in ${bodyColName} (row ${csvRow})`,
+        description: `Row ${csvRow} contains a <script> or <style> block inside "${bodyColName}". Auto-fix strips the full tag block and its inner code/text so script or CSS bodies never leak into Shopify product descriptions.`,
+        rowNumbers: [csvRow],
+        rowIndex,
+        colIndex: bodyHtmlCol,
+        columnName: bodyColName,
+        currentValue: rawBody,
+        suggestedValue: suggested,
+        handle: rowHandleAt(rowIndex),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Aggregate per-category summaries and overall report summary
   // -------------------------------------------------------------------------
   const issuesByCode = new Map<ValidationIssueCode, ValidationIssue[]>();
@@ -2003,6 +2043,22 @@ export function applyValidatorFixes(
     }
 
     recordApplied("SMART_QUOTES", smartQuoteFixCount);
+  }
+
+  // 3b. UNSAFE_HTML_TAGS: strip full <script>...</script> and <style>...</style> blocks from Body (HTML)
+  if (enabledCategories.has("UNSAFE_HTML_TAGS")) {
+    const bodyHtmlCol = findHeaderIndex(headers, "Body (HTML)");
+    if (bodyHtmlCol !== -1) {
+      let htmlFixCount = 0;
+      for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+        const rawBody = getCell(rows[rowIndex], bodyHtmlCol);
+        if (hasUnsafeHtmlBlocks(rawBody)) {
+          rows[rowIndex][bodyHtmlCol] = stripUnsafeHtmlBlocks(rawBody);
+          htmlFixCount += 1;
+        }
+      }
+      recordApplied("UNSAFE_HTML_TAGS", htmlFixCount);
+    }
   }
 
   // 4. EUROPEAN_DECIMAL_COMMA: normalize decimal commas in numeric columns
@@ -2400,7 +2456,13 @@ export function exportInventoryCsvFromValidatedSheet(
       getCell(row, hsCodeCol),
       getCell(row, cooCol),
       normalizedLocation,
-      rawQty,
+      "", // Bin name
+      "", // Incoming (not editable)
+      "", // Unavailable (not editable)
+      "", // Committed (not editable)
+      "", // Available (not editable)
+      "", // On hand (current)
+      rawQty, // On hand (new)
     ]);
   }
 

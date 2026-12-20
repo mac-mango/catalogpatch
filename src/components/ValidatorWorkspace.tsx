@@ -166,6 +166,12 @@ const PREFLIGHT_CHECKS_PREVIEW: readonly PreflightCheckPreview[] = [
     summary: "Warns on Google Drive or Dropbox viewer links in Image Src that Shopify cannot fetch directly.",
     mode: "Manual Review",
   },
+  {
+    code: "UNSAFE_HTML_TAGS",
+    label: "Script & Style HTML Blocks",
+    summary: "Strips full <script>...</script> and <style>...</style> blocks (including inner text) from Body (HTML).",
+    mode: "Auto-Fix",
+  },
 ] as const;
 
 const CATEGORY_LABELS: Readonly<Record<ValidationIssueCode, string>> = {
@@ -174,6 +180,7 @@ const CATEGORY_LABELS: Readonly<Record<ValidationIssueCode, string>> = {
   DIRTY_HANDLE: "Non-URL-Safe Handles",
   SCIENTIFIC_NOTATION_BARCODE: "Scientific Notation Barcodes",
   SMART_QUOTES: "Curly / Smart Quotes",
+  UNSAFE_HTML_TAGS: "Script & Style HTML Blocks",
   EUROPEAN_DECIMAL_COMMA: "Price & Number Formatting",
   NEGATIVE_NUMERIC_VALUE: "Negative Prices & Weights",
   INVALID_INVENTORY_POLICY: "Invalid Inventory Policy",
@@ -996,7 +1003,7 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
             id="validator-upload"
             badge="Pre-Flight Audit"
             label="Upload Shopify Product CSV"
-            sublabel="Drop any Shopify product export or Excel-edited CSV to run all 17 pre-flight checks locally in your browser."
+            sublabel="Drop any Shopify product export or Excel-edited CSV to run all 18 pre-flight checks locally in your browser."
             accept=".csv,text/csv"
             acceptHint=".csv (UTF-8)"
             sheet={workingSheet}
@@ -1006,13 +1013,13 @@ export function ValidatorWorkspace({ ref, onNotify }: ValidatorWorkspaceProps) {
         </div>
       </section>
 
-      {/* Empty State: 17 Pre-Flight Checks Preview */}
+      {/* Empty State: 18 Pre-Flight Checks Preview */}
       {!workingSheet || !report ? (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                17 Automated Shopify Import Pre-Flight Checks
+                18 Automated Shopify Import Pre-Flight Checks
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
                 Upload a Shopify CSV above or load the broken Excel-edited sample

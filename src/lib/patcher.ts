@@ -159,7 +159,13 @@ export const SHOPIFY_INVENTORY_CSV_HEADERS = [
   "HS Code",
   "COO",
   "Location",
-  "Available",
+  "Bin name",
+  "Incoming (not editable)",
+  "Unavailable (not editable)",
+  "Committed (not editable)",
+  "Available (not editable)",
+  "On hand (current)",
+  "On hand (new)",
 ] as const;
 
 export interface SafePatchExportOptions {
@@ -1662,6 +1668,11 @@ export function buildInventoryOnlySheet(
       effectiveSkuIdx >= 0 ? (origRow[effectiveSkuIdx] ?? "") : diffRow.sku;
     const hsCode = hsCodeIdx >= 0 ? (origRow[hsCodeIdx] ?? "") : "";
     const coo = cooIdx >= 0 ? (origRow[cooIdx] ?? "") : "";
+    const parsedNewQty = parseFlexibleNumber(diffRow.newQty);
+    const onHandNew =
+      parsedNewQty.value !== null
+        ? formatQuantity(parsedNewQty.value)
+        : diffRow.newQty.trim();
 
     rows.push([
       handle,
@@ -1676,7 +1687,13 @@ export function buildInventoryOnlySheet(
       hsCode,
       coo,
       normalizedLocation,
-      diffRow.newQty,
+      "", // Bin name
+      "", // Incoming (not editable)
+      "", // Unavailable (not editable)
+      "", // Committed (not editable)
+      "", // Available (not editable)
+      "", // On hand (current)
+      onHandNew, // On hand (new)
     ]);
   }
 

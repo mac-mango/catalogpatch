@@ -11,6 +11,7 @@ import {
   replaceSmartQuotes,
   slugifyHandle,
   findHeaderIndex,
+  stripUnsafeHtmlBlocks,
 } from "./shopifySchema";
 
 export interface CatalogBuilderDefaults {
@@ -380,12 +381,7 @@ function cleanText(raw: string): string {
  */
 export function sanitizeBodyHtml(raw: string): string {
   if (!raw) return "";
-  return replaceSmartQuotes(raw)
-    .value.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "")
-    .replace(/<script\b[^>]*>[\s\S]*$/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*$/gi, "")
-    .trim();
+  return stripUnsafeHtmlBlocks(replaceSmartQuotes(raw).value);
 }
 
 function getCell(row: string[], colIdx: number): string {
